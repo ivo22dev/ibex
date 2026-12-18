@@ -20,6 +20,8 @@ pub enum UnicodeProperty {
     Ascii, AsciiHexDigit, Alphabetic, WhiteSpace, HexDigit, IdStart, IdContinue, JoinControl,
     ExtendedPictographic, RegionalIndicator, DefaultIgnorableCodePoint,
     #[cfg(feature = "intl")]
+    Diacritic,
+    #[cfg(feature = "intl")]
     ScriptExtensions(icu_properties::props::Script),
     #[cfg(feature = "intl")]
     ScriptValue(icu_properties::props::Script),
@@ -92,6 +94,8 @@ impl UnicodeProperty {
 
     fn parse_binary(val: &str) -> Result<Self, String> {
         match val {
+            #[cfg(feature = "intl")]
+            "Diacritic" | "Dia" => Ok(Self::Diacritic),
             "ASCII" => Ok(Self::Ascii),
             "ASCII_Hex_Digit" | "AHex" => Ok(Self::AsciiHexDigit),
             "Alphabetic" | "Alpha" => Ok(Self::Alphabetic),
@@ -227,6 +231,8 @@ impl UnicodeProperty {
             Self::ExtendedPictographic => in_ranges(EXTENDED_PICTOGRAPHIC, cp),
             Self::RegionalIndicator => (0x1F1E6..=0x1F1FF).contains(&cp),
             Self::DefaultIgnorableCodePoint => in_ranges(DEFAULT_IGNORABLE_RANGES, cp),
+            #[cfg(feature = "intl")]
+            Self::Diacritic => icu_properties::CodePointSetData::new::<icu_properties::props::Diacritic>().contains32(cp),
             #[cfg(feature = "intl")]
             Self::ScriptExtensions(script) => icu_properties::script::ScriptWithExtensions::new().has_script32(cp, script),
             #[cfg(feature = "intl")]

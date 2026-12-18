@@ -515,6 +515,20 @@ pub enum BuiltinId {
     ScriptSetStrict = 597,
     WithHasBinding = 598,
     RegExpUnicodeSetsGetter = 599,
+    #[cfg(feature = "intl")]
+    IntlCollatorCtor = 600,
+    #[cfg(feature = "intl")]
+    IntlCompare = 601,
+    #[cfg(feature = "intl")]
+    IntlLocaleCtor = 602,
+    #[cfg(feature = "intl")]
+    IntlLocaleString = 603,
+    #[cfg(feature = "intl")]
+    IntlMaximize = 604,
+    #[cfg(feature = "intl")]
+    IntlMinimize = 605,
+    #[cfg(feature = "intl")]
+    IntlWeekInfo = 606,
 }
 
 impl BuiltinId {
@@ -1008,6 +1022,20 @@ impl BuiltinId {
             597 => Self::ScriptSetStrict,
             598 => Self::WithHasBinding,
             599 => Self::RegExpUnicodeSetsGetter,
+            #[cfg(feature = "intl")]
+            600 => Self::IntlCollatorCtor,
+            #[cfg(feature = "intl")]
+            601 => Self::IntlCompare,
+            #[cfg(feature = "intl")]
+            602 => Self::IntlLocaleCtor,
+            #[cfg(feature = "intl")]
+            603 => Self::IntlLocaleString,
+            #[cfg(feature = "intl")]
+            604 => Self::IntlMaximize,
+            #[cfg(feature = "intl")]
+            605 => Self::IntlMinimize,
+            #[cfg(feature = "intl")]
+            606 => Self::IntlWeekInfo,
             _ => Self::Noop,
         }
     }
@@ -1374,7 +1402,7 @@ impl BuiltinId {
             | Self::InvokeHostCap => true,
             Self::InvokeExternalNative => (bound_cap & 0x8000) == 0,
             #[cfg(feature = "intl")]
-            Self::IntlNumberFormatCtor | Self::IntlDateTimeFormatCtor => true,
+            Self::IntlNumberFormatCtor | Self::IntlDateTimeFormatCtor | Self::IntlLocaleCtor | Self::IntlCollatorCtor => true,
             #[cfg(feature = "web-apis")]
             Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40 | crate::web_apis::finalizers::FIRST),
             _ => false,

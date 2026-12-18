@@ -555,6 +555,13 @@ pub fn call_builtin_extra(
         }
         #[cfg(feature = "intl")]
         BuiltinId::IntlGetCanonicalLocales
+        | BuiltinId::IntlCollatorCtor
+        | BuiltinId::IntlCompare
+        | BuiltinId::IntlLocaleCtor
+        | BuiltinId::IntlLocaleString
+        | BuiltinId::IntlMaximize
+        | BuiltinId::IntlMinimize
+        | BuiltinId::IntlWeekInfo
         | BuiltinId::IntlNumberFormatCtor
         | BuiltinId::IntlNumberFormatFormat
         | BuiltinId::IntlNumberFormatResolvedOptions

@@ -3,6 +3,7 @@
 //!
 //! @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — opt-in pure-Rust icu4x Intl bridge
 
+mod language;
 use crate::array::{alloc_array, array_get, array_push};
 use crate::builtins::BuiltinId;
 use crate::object::{
@@ -23,6 +24,7 @@ pub const MAX_INTL_CACHE: usize = 64;
 
 #[derive(Default)]
 pub struct IntlState {
+    collation: Option<(String, ibex_intl::language::CollatorBorrowed<'static>)>,
     nf_cache: Vec<(String, NumberFormatter)>,
     dtf_cache: Vec<(String, DateTimeFormatter)>,
 }
@@ -197,6 +199,7 @@ pub fn init_intl_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         dtfc_v,
     )?;
 
+    language::install(vm, r_intl)?;
     let intl_ptr = vm.root_at(r_intl).as_ptr().unwrap();
     def_method(
         vm,
@@ -235,6 +238,7 @@ pub fn lockdown_intl_intrinsics(vm: &mut Vm) {
     let Some(intl_p) = intl_v.as_ptr().filter(|_| intl_v.is_object()) else {
         return;
     };
+    language::freeze(vm, intl_v);
     let a_nf = vm.roots.atoms.intern("NumberFormat");
     let a_dtf = vm.roots.atoms.intern("DateTimeFormat");
     let a_proto = vm.wk.prototype;
@@ -531,13 +535,14 @@ fn attach_bound_format(
     proto_root: usize,
     fallback_id: BuiltinId,
 ) -> Result<(), Value> {
-    let a_fmt = vm.roots.atoms.intern("format");
+    let name = if matches!(fallback_id, BuiltinId::IntlCompare) { "compare" } else { "format" };
+    let a_fmt = vm.roots.atoms.intern(name);
     let proto_v = vm.root_at(proto_root);
     let proto_fn = get_prop_by_atom(vm, proto_v, a_fmt);
     let target_v = if proto_fn.is_object() {
         proto_fn
     } else {
-        let nf = alloc_native_fn(vm, fallback_id as u32, "format", 1)
+        let nf = alloc_native_fn(vm, fallback_id as u32, name, 1)
             .map_err(|_| vm.make_range_error("Out of memory"))?;
         Value::from_object(nf)
     };
@@ -545,7 +550,7 @@ fn attach_bound_format(
     let bound = alloc_native_fn(
         vm,
         BuiltinId::BoundCallback as u32,
-        "bound format",
+        if name == "compare" { "bound compare" } else { "bound format" },
         u32::MAX,
     )
     .map_err(|_| {
@@ -590,6 +595,13 @@ pub(crate) fn dispatch_intl(
     args: &[Value],
 ) -> Result<Value, Value> {
     match id {
+        BuiltinId::IntlCollatorCtor
+        | BuiltinId::IntlCompare
+        | BuiltinId::IntlLocaleCtor
+        | BuiltinId::IntlLocaleString
+        | BuiltinId::IntlMaximize
+        | BuiltinId::IntlMinimize
+        | BuiltinId::IntlWeekInfo => language::dispatch(vm, id, this, args),
         BuiltinId::IntlGetCanonicalLocales => {
             let req = extract_locale_list(vm, args.first().copied())?;
             let canonical = get_canonical_locales(&req).map_err(|e| vm.make_range_error(&e))?;
