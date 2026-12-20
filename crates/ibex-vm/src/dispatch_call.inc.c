@@ -743,19 +743,19 @@
         goto L_call_native_slow;
     }
 
+    OP_LABEL(OP_CALL_THIS1, call_this1) {
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0007.019#2.2 — keep the evaluated receiver, argument and callee on a miss. */
-#define TRY_SAVED_PUSH() do { \
-    if (_fm->init_kind == FIELD_PUSH && _fm->init_data) { \
+#define TRY_SAVED_FIELD() do { \
+    if (_fm->init_kind == LIMIT_GUARD || (_fm->init_kind == FIELD_PUSH && _fm->init_data)) { \
         uint32_t ticks = ibex_try_field_read(vm, cage, _fm, _fn_id, this_v, 1, a0, budget, \
                                             _nxt, new_regs, regs + dst); \
         if (ticks) { budget -= ticks; NEXT_AT(ip + OP_LEN_CALL_THIS1); } \
     } \
 } while (0)
 #else
-#define TRY_SAVED_PUSH() ((void)0)
+#define TRY_SAVED_FIELD() ((void)0)
 #endif
-    OP_LABEL(OP_CALL_THIS1, call_this1) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
         uint64_t a0 = regs[ip[4]];
@@ -776,6 +776,20 @@
                     NEXT_AT(ip + OP_LEN_CALL_THIS1);
                 }
             }
+            /* @ref LLP 0007.019#2.5 — use the evaluated method and argument.
+             * The helper may already have reserved a box on a miss, so go
+             * straight to the normal Rust call without a second attempt. */
+            if ((uint8_t)header == CELL_NATIVE_FN && bid == BID_ARRAY_PUSH) {
+                uint64_t result;
+                if (ibex_try_array_push_fast(vm, cage, this_v, &a0, 1, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
+                }
+                slow_callee = callee_v; slow_this = this_v;
+                slow_abuf[0] = a0; slow_args = slow_abuf; slow_argc = 1u;
+                slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS1;
+                goto L_dispatch_native_miss;
+            }
 #endif
             if (__builtin_expect((uint8_t)header == CELL_NATIVE_FN
                     && (uint32_t)(header >> 32) == BID_REGEXP_EXEC, 0) && !vm->no_regexp_route) {
@@ -787,13 +801,13 @@
                     regs[dst] = result;
                     NEXT_AT(ip + OP_LEN_CALL_THIS1);
                 }
-                goto L_dispatch_regexp_miss;
+                goto L_dispatch_native_miss;
             }
         }
 #endif
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS1, dst, OP_LEN_CALL_THIS1, 1u, 1, {
             new_regs[0] = a0;
-            TRY_SAVED_PUSH();
+            TRY_SAVED_FIELD();
         });
         if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT, 1)) {
             uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
@@ -811,8 +825,9 @@
         goto L_call_native_slow;
     }
 
-#undef TRY_SAVED_PUSH
+#undef TRY_SAVED_FIELD
 
+    OP_LABEL(OP_CALL_THIS2, call_this2) {
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 #define TRY_ARG_SELECT() do { \
     if (_fm->init_kind == ARG_SELECT && budget > 2u && \
@@ -836,7 +851,6 @@
 #define TRY_ARG_SELECT() ((void)0)
 #define TRY_ARG_COMPARE() ((void)0)
 #endif
-    OP_LABEL(OP_CALL_THIS2, call_this2) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
 #ifdef IBEX_JIT
@@ -880,7 +894,7 @@
                     regs[dst] = result;
                     NEXT_AT(ip + OP_LEN_CALL_THIS2);
                 }
-                goto L_dispatch_regexp_miss;
+                goto L_dispatch_native_miss;
             }
         }
 #endif

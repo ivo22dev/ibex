@@ -9,40 +9,6 @@
 #ifndef IBEX_DISPATCH_CELL_LAYOUT_H
 #  include "dispatch_cell_layout.h"
 #endif
-/* Value & SmallValue Constants (exact lockstep with crates/ibex-value) */
-#define CANONICAL_NAN_BITS  UINT64_C(0x7ff8000000000000)
-#define FIRST_TAG_BITS      UINT64_C(0xfff9000000000000)
-#define ETAG_EMPTY          UINT64_C(0xfff9000000000000)
-#define ETAG_UNDEFINED      UINT64_C(0xfff9800000000000)
-#define ETAG_NULL           UINT64_C(0xfffa000000000000)
-#define ETAG_BOOL           UINT64_C(0xfffa800000000000)
-#define ETAG_FALSE          (ETAG_BOOL)
-#define ETAG_TRUE           (ETAG_BOOL | UINT64_C(1))
-#define ETAG_SYMBOL         UINT64_C(0xfffb000000000000)
-#define ETAG_HOST_CAP       UINT64_C(0xfffb800000000000)
-#define ETAG_MASK           UINT64_C(0xffff800000000000)
-#define PTAG_STRING         UINT64_C(0xfffc000000000000)
-#define PTAG_BIGINT         UINT64_C(0xfffd000000000000)
-#define PTAG_OBJECT         UINT64_C(0xfffe000000000000)
-#define PTAG_CELL           UINT64_C(0xffff000000000000)
-#define PTAG_MASK           UINT64_C(0xffff000000000000)
-
-#define STAG_MASK           7u
-#define STAG_OBJECT         0u
-#define STAG_STRING         1u
-#define STAG_BIGINT         2u
-#define STAG_BOXED_DOUBLE   3u
-#define STAG_SMI            4u
-#define STAG_CELL           5u
-#define STAG_SYM_OR_CAP     6u
-#define STAG_IMMEDIATE      7u
-
-#define SV_EMPTY            7u
-#define SV_UNDEFINED        ((1u << 3) | 7u)
-#define SV_NULL             ((2u << 3) | 7u)
-#define SV_FALSE            ((3u << 3) | 7u)
-#define SV_TRUE             ((4u << 3) | 7u)
-
 #define CALL_FRAME_SUPER_FLAG 0x40000000u
 
 /* Dispatch statuses */
@@ -53,7 +19,7 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 9u
+#define IBEX_AOT_ABI_VERSION 10u
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
 #define FUNC_FLAG_DERIVED_CTOR (1u << 7)
@@ -393,17 +359,17 @@ extern int ibex_try_coll_iter_create_fast(VmState *, uint8_t *, uint32_t, uint64
 extern int ibex_try_iter_open_fast(VmState *vm, uint8_t *cage, uint64_t src, uint64_t *out_iter);
 extern int ibex_try_iter_close_fast(const VmState *vm, const uint8_t *cage, uint64_t iter);
 /* Shared module-independent AOT runtime helpers (`dispatch_aot_helpers.c`, LLP 0024.003 §2.1). */
-extern uint32_t ibex_aot_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v);
+extern IBEX_PRESERVE uint32_t ibex_aot_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v);
 extern void ibex_aot_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv);
-extern uint64_t ibex_aot_ool_unpack_sv(const uint8_t *cage, uint32_t sv);
-extern uint32_t ibex_aot_str_eq(VmState *vm, const uint8_t *cage, uint64_t a, uint64_t b);
+extern IBEX_PRESERVE uint64_t ibex_aot_ool_unpack_sv(const uint8_t *cage, uint32_t sv);
+extern IBEX_PRESERVE uint32_t ibex_aot_str_eq(VmState *vm, const uint8_t *cage, uint64_t a, uint64_t b);
 extern uint64_t ibex_aot_typeof(const VmState *vm, const uint8_t *cage, uint64_t v);
 extern int ibex_aot_in_dense_array(const VmState *vm, const uint8_t *cage, uint64_t kv, uint64_t ov);
 extern int ibex_aot_prims_to_f64(uint64_t a, uint64_t b, double *out_a, double *out_b);
 extern int ibex_aot_try_add(VmState *vm, uint8_t *cage, uint64_t a, uint64_t b, uint64_t *out);
 extern int ibex_aot_get_callee(const VmState *vm, const uint8_t *cage, uint64_t ov, uint16_t atom_id, const Pic4 *pic, uint64_t *out_val);
 extern int ibex_aot_get_length(const VmState *vm, const uint8_t *cage, uint64_t v, uint64_t *out_val);
-extern int ibex_aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, uint32_t slot_off, uint64_t v);
+extern IBEX_PRESERVE int ibex_aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, uint32_t slot_off, uint64_t v);
 extern int32_t ibex_aot_store_slot_slow(VmState *vm, CallFrame *fp, uint64_t site, uint64_t v) IBEX_COLD;
 extern int ibex_aot_try_array_push(VmState *vm, uint8_t *cage, uint64_t arr, uint64_t v);
 /* Nursery bump allocation; 0 means the caller must spill and take the allocating slow path. */
@@ -417,11 +383,11 @@ extern int ibex_aot_try_mega_get_key(const VmState *vm, const uint8_t *cage, con
 extern int ibex_aot_cold_pic_get_extra(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t sh, uint32_t ic, uint16_t atom_id, const Pic4 *pic, uint64_t *out_val);
 extern int ibex_aot_cold_pic_put_poly(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sh, uint32_t ic, uint32_t atom_id, const Pic4 *pic, uint64_t val);
 extern int ibex_aot_pic_get_synth_cell(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint64_t ohdr, const Pic4 *pic, uint64_t *out_val);
-extern int ibex_aot_compact_get_by_id(const VmState *vm, const uint8_t *cage, uint64_t ov, uint16_t atom_id, const Pic4 *pic, uint64_t *out_val);
+extern IBEX_PRESERVE int ibex_aot_compact_get_by_id(const VmState *vm, const uint8_t *cage, uint64_t ov, uint16_t atom_id, const Pic4 *pic, uint64_t *out_val);
 extern int ibex_aot_try_put_arr_len(uint8_t *cage, uint8_t *o, uint64_t hdr, const Pic4 *pic, uint64_t val);
 extern int ibex_aot_has_cached_setter(const uint8_t *cage, uint64_t obj, const Pic4 *pic);
-extern int ibex_aot_compact_put_by_id(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t val, uint32_t atom_id, const Pic4 *pic);
-extern int ibex_aot_compact_get_by_val(const VmState *vm, const uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t *out_val);
+extern IBEX_PRESERVE int ibex_aot_compact_put_by_id(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t val, uint32_t atom_id, const Pic4 *pic);
+extern IBEX_PRESERVE int ibex_aot_compact_get_by_val(const VmState *vm, const uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t *out_val);
 extern int ibex_aot_compact_put_by_val(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t vv);
 /* `site` packs a call site: pc (bits 0..32), instruction length (32..40), register (40..48), argc, atom or slot offset (48..64). */
 #define AOT_SITE_PC(site) ((uint32_t)(site))
@@ -429,7 +395,7 @@ extern int ibex_aot_compact_put_by_val(VmState *vm, uint8_t *cage, uint64_t ov, 
 #define AOT_SITE_DST(site) ((uint8_t)((site) >> 40))
 #define AOT_SITE_X(site) ((uint32_t)((site) >> 48))
 extern int32_t ibex_aot_compact_call_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, const uint64_t *args, uint64_t site, uint64_t *out_ret);
-extern int32_t ibex_aot_compact_call_reg_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t site, uint64_t *out_ret);
+extern int32_t ibex_aot_get_by_val_slow(VmState *vm, CallFrame *fp, uint64_t ov, uint64_t kv, uint64_t site, uint64_t *io_cr) IBEX_COLD;
 extern int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, uint64_t ov, Pic4 *pic, int gk, uint64_t site, uint64_t *io_cr);
 extern int32_t ibex_aot_finish_interpreted(VmState *vm, uint64_t *out_ret);
 extern int32_t ibex_aot_compact_construct(VmState *vm, CallFrame *fp, uint64_t cv, const uint64_t *args, uint64_t site, uint64_t *out_ret);
@@ -614,16 +580,25 @@ IBEX_ALWAYS_INLINE float f64_to_f32_safe(double dv) {
 
 IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
     uint32_t tag = sv & STAG_MASK;
-    /* @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — expand aligned pointers without a per-tag indirect branch */
-    static const uint64_t pointer_tags[] = {
-        [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING,
-        [STAG_BIGINT] = PTAG_BIGINT,
-    };
 #if defined(IBEX_ARM64_INTERP_FAST_PATHS)
     if (tag == STAG_OBJECT) return PTAG_OBJECT | (uint64_t)sv;
 #endif
+    /* @ref LLP 0001#3.1 — expand aligned pointers without a per-tag indirect branch. */
     if (__builtin_expect(tag <= STAG_BIGINT, 1)) {
+#if defined(IBEX_JIT) && defined(IBEX_ARM64_INTERP_FAST_PATHS)
+        /* The low tag in sv cancels the subtraction, leaving the full unsigned offset. */
+        static const uint64_t pointer_bias[] = {
+            [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING - STAG_STRING,
+            [STAG_BIGINT] = PTAG_BIGINT - STAG_BIGINT,
+        };
+        return pointer_bias[tag] + (uint64_t)sv;
+#else
+        static const uint64_t pointer_tags[] = {
+            [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING,
+            [STAG_BIGINT] = PTAG_BIGINT,
+        };
         return pointer_tags[tag] | (uint64_t)(sv & ~STAG_MASK);
+#endif
     }
     if (tag == STAG_SMI) {
         double d = (double)((int32_t)sv >> 3);
@@ -678,11 +653,24 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
 #endif
         return 0;
     }
+#if defined(IBEX_JIT) && defined(IBEX_ARM64_INTERP_FAST_PATHS)
+    /* @ref LLP 0001#3.1 — the four pointer tags are the last four high words. */
+    if (v >= PTAG_STRING) {
+        _Static_assert((PTAG_STRING >> 48) == 0xfffc && (PTAG_BIGINT >> 48) == 0xfffd &&
+                       (PTAG_OBJECT >> 48) == 0xfffe && (PTAG_CELL >> 48) == 0xffff,
+                       "pointer tag order must match the compact tag table");
+        static const uint8_t tags[] = { STAG_STRING, STAG_BIGINT, STAG_OBJECT, STAG_CELL };
+        if (__builtin_expect(((uint32_t)v & STAG_MASK) != 0u, 0)) return 0;
+        *out_sv = (uint32_t)v | tags[(v >> 48) & 3u];
+        return 1;
+    }
+#else
     uint64_t ptag = v & PTAG_MASK;
     if (ptag == PTAG_OBJECT) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_OBJECT; return 1; }
     if (ptag == PTAG_STRING) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_STRING; return 1; }
     if (ptag == PTAG_BIGINT) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_BIGINT; return 1; }
     if (ptag == PTAG_CELL)   { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_CELL;   return 1; }
+#endif
     if (v == ETAG_UNDEFINED) { *out_sv = SV_UNDEFINED; return 1; }
     if (v == ETAG_NULL)      { *out_sv = SV_NULL;      return 1; }
     if (v == ETAG_FALSE)     { *out_sv = SV_FALSE;     return 1; }
@@ -1303,11 +1291,7 @@ extern int ibex_call_cap_fast_ool(
 );
 
 IBEX_ALWAYS_INLINE int inline_pic_get_obj(
-    const VmState *vm,
-    const uint8_t *cage,
-    uint64_t ov,
-    const Pic4 *pic,
-    uint64_t *out_callee
+    const VmState *vm, const uint8_t *cage, uint64_t ov, const Pic4 *pic, uint64_t *out_callee
 ) {
     if (__builtin_expect((ov & PTAG_MASK) != PTAG_OBJECT, 0)) {
         return ibex_pic_get_obj_non_obj_ool(vm, cage, ov, pic, out_callee);
@@ -1326,8 +1310,12 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
         else if (e[3].shape_id == sh) e += 3;
         else return 0;
     }
-    uint32_t ke = e->kind_epoch, pkind = ke & 0xffu, sv;
+    uint32_t ke = e->kind_epoch, pkind = ke & 0xffu, sv; /* @ref LLP 0030.002#4 — packed method guard. */
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    if (__builtin_expect(ke == ((vm->proto_epoch << 8) | PIC_PROTO_INLINE), 1)) {
+#else
     if (__builtin_expect(pkind == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
+#endif
         memcpy(&sv, cage + e->aux_u32 + OFF_OBJ_SLOTS + e->slot * 4u, 4);
         if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
             *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);

@@ -3,6 +3,22 @@
 use super::*;
 use ibex_value::{STAG_BOXED_DOUBLE, STAG_OBJECT, STAG_SMI, STAG_STRING, STAG_SYM_OR_CAP};
 
+#[derive(Clone, Copy, Default)]
+struct QuotedField {
+    position: usize,
+    first: bool,
+    string: HeapPtr32,
+    start: usize,
+    end: usize,
+}
+
+// @ref LLP 0007.011#2.1 — ancestors and cached offsets belong to one
+// traversal of one output buffer, even if a caller reuses the shape cache.
+struct PlainWalk {
+    parents: [HeapPtr32; 32],
+    quoted_fields: [QuotedField; 8],
+}
+
 // @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — plain data traversal
 // The shared VM borrow excludes guest calls and collections. Track only
 // ancestors so a repeated reference in a different branch remains legal.
@@ -12,13 +28,27 @@ pub(super) fn write_plain(
     val: Value,
     out: &mut Vec<u8>,
     ctx: &mut FastStringifyCtx,
-    parents: &mut [HeapPtr32; 32],
+) -> bool {
+    let mut walk = PlainWalk {
+        parents: [HeapPtr32::NULL; 32],
+        quoted_fields: [QuotedField::default(); 8],
+    };
+    write_plain_value(vm, val, out, ctx, &mut walk, 0)
+}
+
+#[inline(always)]
+fn write_plain_value(
+    vm: &Vm,
+    val: Value,
+    out: &mut Vec<u8>,
+    ctx: &mut FastStringifyCtx,
+    walk: &mut PlainWalk,
     depth: usize,
 ) -> bool {
     if !val.is_object() {
         return write_json_primitive(vm, val, out, &mut ctx.all_ascii);
     }
-    write_plain_container(vm, val.as_ptr().unwrap(), out, ctx, parents, depth)
+    write_plain_container(vm, val.as_ptr().unwrap(), out, ctx, walk, depth)
 }
 
 fn write_plain_container(
@@ -26,11 +56,12 @@ fn write_plain_container(
     ptr: HeapPtr32,
     out: &mut Vec<u8>,
     ctx: &mut FastStringifyCtx,
-    parents: &mut [HeapPtr32; 32],
+    walk: &mut PlainWalk,
     depth: usize,
 ) -> bool {
     // @ref LLP 0007.011#2.1 — compare shallow paths without a search loop.
     // Slots after depth may still refer to siblings in the previous branch.
+    let parents = &mut walk.parents;
     if depth == parents.len() {
         return false;
     }
@@ -62,7 +93,7 @@ fn write_plain_container(
                 }
                 if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
                     out.extend_from_slice(b"null");
-                } else if !write_plain(vm, v, out, ctx, parents, depth + 1) {
+                } else if !write_plain_value(vm, v, out, ctx, walk, depth + 1) {
                     return false;
                 }
             }
@@ -82,27 +113,32 @@ fn write_plain_container(
                 }
                 if sv.tag() == STAG_STRING {
                     let string = sv.as_ptr().unwrap();
+                    // @ref LLP 0007.011#2.1 — the shared walk keeps string identities
+                    // stable. An omitted earlier property can change the comma.
+                    let position = start as usize + i;
+                    let index = position % walk.quoted_fields.len();
+                    let cached = walk.quoted_fields[index];
+                    if cached.string == string && cached.position == position && cached.first == first {
+                        out.extend_from_within(cached.start..cached.end);
+                        first = false;
+                        continue;
+                    }
+                    let offset = out.len();
                     let (raw, wide, _, _) = unsafe { string_parts(&vm.heap, string) };
                     if wide || !prop.write_short_text(&ctx.key_bytes, out, first, raw) {
                         prop.write_prefix(&ctx.key_bytes, out, first);
-                        // @ref LLP 0007.011#2.1 — only the shared walk reuses quoted bytes.
-                        let index = (start as usize + i) % ctx.quoted_fields.len();
-                        let slot = &mut ctx.quoted_fields[index];
-                        if slot.string == string {
-                            out.extend_from_within(slot.start..slot.end);
-                        } else {
-                            let offset = out.len();
-                            write_string_fast(vm, string, out, &mut ctx.all_ascii);
-                            *slot = QuotedField { string, start: offset, end: out.len() };
-                        }
+                        write_string_fast(vm, string, out, &mut ctx.all_ascii);
                     }
+                    walk.quoted_fields[index] = QuotedField {
+                        string, position, first, start: offset, end: out.len(),
+                    };
                     first = false;
                     continue;
                 }
                 prop.write_prefix(&ctx.key_bytes, out, first);
                 match sv.tag() {
                     STAG_OBJECT => {
-                        if !write_plain_container(vm, sv.as_ptr().unwrap(), out, ctx, parents, depth + 1) {
+                        if !write_plain_container(vm, sv.as_ptr().unwrap(), out, ctx, walk, depth + 1) {
                             return false;
                         }
                     }
@@ -131,27 +167,27 @@ fn write_pair(vm: &Vm, ctx: &mut FastStringifyCtx, out: &mut Vec<u8>, pair: [f64
     let width = table.len().ilog2();
     let first = &table[(hash >> (64 - width)) as usize];
     let mut slot = first;
-    // Select the source before copying its 47 bytes of text.
-    let mut probe = first;
-    let primary = first.get();
-    if primary.len != 0 && primary.bits != bits {
-        // Prefer an empty alternative. On two misses in occupied slots
-        // replace the primary, leaving the alternative available for reuse.
-        let other = &table[((hash << width) >> (64 - width)) as usize];
-        probe = other;
-        if other.get().len == 0 {
-            slot = other;
+    // @ref LLP 0007.011#2.1 — the first empty slot ends the search.
+    // Entries stay occupied until a full reset, even after replacement.
+    let mut probes = 0;
+    for n in 0..6 {
+        probes += 1;
+        let index = ((hash << (n * width)) >> (64 - width)) as usize;
+        let probe = &table[index];
+        let saved = probe.get();
+        if saved.len == 0 {
+            slot = probe;
+            break;
+        }
+        if saved.bits == bits {
+            ctx.pair_misses = 0;
+            append_pair(out, probe);
+            return;
         }
     }
-    let saved = probe.get();
-    if saved.len != 0 && saved.bits == bits {
-        ctx.pair_misses = 0;
-        let end = out.len() + usize::from(saved.len);
-        out.extend_from_slice(&saved.text);
-        out.truncate(end);
-        return;
-    }
-    ctx.pair_misses += 1;
+    // Stop trying sooner when unrelated pairs compete for a full table.
+    // Entry requires fewer than 64 failed probes, so this reaches at most 69.
+    ctx.pair_misses += probes;
     let start = out.len();
     write_number_fast(out, pair[0]);
     out.push(b',');
@@ -165,6 +201,16 @@ fn write_pair(vm: &Vm, ctx: &mut FastStringifyCtx, out: &mut Vec<u8>, pair: [f64
         slot.set(entry);
         ctx.wrote_pair = true;
     }
+}
+
+// @ref LLP 0007.011#2.1 — on Linux x86-64, inlining copies 47 bytes
+// before the key comparison at each probe. Read the spelling only on a hit.
+#[cfg_attr(all(target_os = "linux", target_arch = "x86_64"), inline(never))]
+fn append_pair(out: &mut Vec<u8>, probe: &std::cell::Cell<crate::abi::JsonPair>) {
+    let saved = probe.get();
+    let end = out.len() + usize::from(saved.len);
+    out.extend_from_slice(&saved.text);
+    out.truncate(end);
 }
 
 // A dense double array cannot invoke indexed getters. Require the complete
@@ -814,11 +860,33 @@ fn numeric_pairs_compare_both_words_and_reuse_only_complete_spellings() {
     let atom = vm.roots.atoms.intern("toJSON");
     let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
     let mut out = vec![];
-    // Both changes cancel before the multiplication, sharing both probe indices.
+    // All six hash slices for this pair address different slots. Changes
+    // to both words cancel before multiplication, preserving every index.
     let colliding = |i: u64| [
         f64::from_bits(1.25f64.to_bits() ^ (i << 17)),
         f64::from_bits(4.0f64.to_bits() ^ i),
     ];
+    for i in 0..6 {
+        write_pair(&vm, &mut ctx, &mut out, colliding(i));
+    }
+    assert_eq!(ctx.pair_misses, 21); // 1 + 2 + 3 + 4 + 5 + 6 probes
+    for i in 0..6 {
+        let pair = colliding(i);
+        let mut expected = vec![b'['];
+        write_number_fast(&mut expected, pair[0]);
+        expected.push(b',');
+        write_number_fast(&mut expected, pair[1]);
+        // Every probe can supply the hit, even across an output reallocation.
+        out = vec![b'['];
+        write_pair(&vm, &mut ctx, &mut out, pair);
+        assert_eq!(out, expected);
+        assert_eq!(ctx.pair_misses, 0);
+    }
+    // With no empty slot, the seventh pair replaces the first.
+    write_pair(&vm, &mut ctx, &mut out, colliding(6));
+    assert_eq!(ctx.pair_misses, 6);
+    write_pair(&vm, &mut ctx, &mut out, colliding(0));
+    assert_eq!(ctx.pair_misses, 12);
     for pair in [
         [0.0, 0.0], [-0.0, 0.0], [f64::NAN, f64::NEG_INFINITY],
         [f64::MAX, -f64::MAX], [-1.25, 4.0], [1.25, -4.0],

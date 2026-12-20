@@ -39,8 +39,6 @@
 #define ibex_dispatch_iter_next ibex_try_iter_next_raw
 #endif
 
-#include "dispatch_cached_fields.h"
-
 static __attribute__((noinline)) int ibex_try_getter_entry(
     const VmState *vm,
     const uint8_t *cage,
@@ -88,6 +86,8 @@ static __attribute__((noinline)) int ibex_try_getter_entry(
     }
     return 0;
 }
+
+#include "dispatch_cached_fields.h"
 
 static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     const VmState *vm,
@@ -1145,7 +1145,7 @@ L_call_getter_slow: {
     TRY_CALL_CLOSURE(slow_callee, slow_this, slow_ret_ip, slow_dst, slow_ret_ip - ip, 0u, 0, {
         uint64_t value;
         if (budget > 1u && _fm->aot_fn == NULL && !vm->gc_stress
-            && try_leaf_getter(cage, slow_callee, slow_this, _code, &value)) {
+            && try_leaf_getter(cage, slow_callee, slow_this, IBEX_GETTER_SOURCE(_fm, _code), &value)) {
             --budget;
             regs[slow_dst] = value;
             NEXT_AT(slow_ret_ip);
@@ -1429,9 +1429,9 @@ L_call_native_slow: {
         }
     }
 #ifdef IBEX_JIT
-/* @ref LLP 0003#2 — the fixed-arity matcher already declined this
+/* @ref LLP 0003#2 — the fixed-arity helper already declined this
  * native call. Publish the call site and enter Rust exactly once. */
-L_dispatch_regexp_miss:
+L_dispatch_native_miss:
 #endif
     PREP_SLOW(); vm->fuel_budget_left = budget;
     uint64_t res = ibex_slow_call_native_dispatch(vm, slow_callee, slow_this, slow_args, slow_argc);
@@ -1480,3 +1480,10 @@ L_call_jit_slow: {
 }
 #endif
 }
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* Keep the compact JIT entry separate from the interpreter dispatch loop. */
+uint32_t ibex_init_triple(VmState *vm, CallFrame *fp, uint64_t cv, const uint64_t *args) {
+    return init_triple(vm, fp, cv, args);
+}
+#endif

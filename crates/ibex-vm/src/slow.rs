@@ -500,12 +500,12 @@ pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw
                             (crate::abi::PIC_OWN_INLINE << 24) | desc.slot,
                             0,
                         );
-                    } else if !is_dict {
+                    } else if !is_dict && desc.slot <= 0x00ff_ffff {
                         crate::pic_cache::record_by_val_get(
                             vm,
                             sh,
                             cache_k,
-                            crate::abi::PIC_OWN_GETTER << 24,
+                            (crate::abi::PIC_OWN_GETTER << 24) | desc.slot,
                             0,
                         );
                     }
@@ -834,7 +834,13 @@ pub unsafe extern "C" fn ibex_slow_get_length_dispatch(
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.get_length += 1;
-    crate::pic_cache::slow_get_length_impl(vm, Value(obj_raw), unsafe { getter.as_mut() })
+    let recv = Value(obj_raw);
+    if recv.is_null() || recv.is_undefined() {
+        let err = vm.make_type_error("Cannot read properties of null or undefined");
+        set_throw(vm, err);
+        return Value::UNDEFINED.raw();
+    }
+    crate::pic_cache::slow_get_length_impl(vm, recv, unsafe { getter.as_mut() })
 }
 
 #[unsafe(no_mangle)]

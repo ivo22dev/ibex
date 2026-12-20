@@ -32,6 +32,12 @@ L_load_str_body: {
     if (__builtin_expect(sp != 0u, 1)) {
         uint64_t lit = PTAG_STRING | (uint64_t)sp;
         regs[ip[1]] = lit;
+#if defined(IBEX_JIT) && ((defined(__x86_64__) && defined(__linux__)) || \
+    (defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)))
+        if (*sh_next == OP_LOAD_STR8 || *sh_next == OP_GET_BY_ID8) {
+            NEXT_AT(after_string_literal(vm, cage, ics, regs, sh_next, ip[1]));
+        }
+#endif
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
         /* @ref LLP 0024.002#2.1 — load both operands after the assignment.
          * The largest possible cached string must fit on both sides of the cursor. */
@@ -48,6 +54,24 @@ L_load_str_body: {
                     }
                 }
             }
+        }
+        /* @ref LLP 0001#3.4 — read the operands after the load. Only
+         * forward targets can bypass the branch's backedge check. */
+        if ((*sh_next == OP_JSTRICT_EQ8 || *sh_next == OP_JSTRICT_NEQ8)
+                && sh_next[2] == ip[1] && (int8_t)sh_next[3] > 0) {
+            uint64_t test = regs[sh_next[1]];
+            int eq = test == lit || ((test & PTAG_MASK) == PTAG_STRING &&
+                                    dispatch_str_strict_eq(vm, cage, test, lit));
+            if (*sh_next == OP_JSTRICT_NEQ8) NEXT_AT(sh_next + (eq ? OP_LEN_JSTRICT_NEQ8 : sh_next[3]));
+            if (eq) NEXT_AT(sh_next + sh_next[3]);
+            /* @ref LLP 0032.003#2.3 — preserve switch entry on a missed case. */
+            sh_next += OP_LEN_JSTRICT_EQ8;
+            if (vm->jit_loops && fp->fn_id < vm->num_funcs && vm->jit_loops[fp->fn_id].entry) {
+                ip = sh_next;
+                sh_u32 = fp->fn_id;
+                goto L_try_jit_region;
+            }
+            NEXT_AT(sh_next);
         }
 #endif
         /* @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — skip the next dispatch on a string case miss
@@ -547,9 +571,29 @@ L_get_by_id_body: {
                 else {
                     if (e[3].shape_id != 0u) {
                         uint16_t atom = (*ip == OP_GET_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
+#if defined(IBEX_JIT) && defined(__linux__) && defined(__x86_64__)
+                        /* @ref LLP 0007.015#2.1 — keep common shared hits in dispatch.
+                         * The slot reader checks the receiver's current capacity. */
+                        uint32_t key = (vm->cur_module_id << 16) | atom;
+                        const MegaGetEntry *me = mega_get_entry(vm, sh, key);
+                        if (!me) goto L_get_by_id_slow;
+                        if (me->kind_epoch == ((vm->proto_epoch << 8) | PIC_ABSENT)) {
+                            regs[dst] = ETAG_UNDEFINED;
+                            NEXT_AT(sh_next);
+                        }
+                        uint64_t mv;
+                        if ((me->kind_epoch & 0xffu) == PIC_OWN_INLINE) {
+                            if (!inline_read_own_slot(cage, obj, meta >> 16, me->slot, &mv)) goto L_get_by_id_slow;
+                            regs[dst] = mv;
+                            NEXT_AT(sh_next);
+                        }
+                        int mr = read_mega_entry(vm, cage, obj, meta, me, &mv);
+                        const uint8_t *nx = sh_next;
+#else
                         uint64_t mv;
                         int mr = ibex_try_mega_get(vm, cage, obj, meta, sh, atom, &mv);
                         const uint8_t *nx = ip + OP_LENGTHS[*ip];
+#endif
                         if (mr == 1) { regs[dst] = mv; NEXT_AT(nx); }
                         else if (mr == 2) {
                             slow_callee = mv; slow_this = ov; slow_dst = dst; slow_ret_ip = nx;
@@ -894,6 +938,12 @@ L_new_array_body: {
     uint32_t da_sz = (16u + cap * 8u + 7u) & ~7u;
     uint32_t total_sz = da_sz + 24u;
     if (__builtin_expect(!vm->gc_stress && cap <= 64u && vm->nursery_ptr + total_sz <= vm->nursery_end, 1)) {
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        if (cap == 4u && (*sh_next == OP_LOAD_STR8 || *sh_next == OP_ARRAY_PUSH)) {
+            const uint8_t *after = start_string_array(vm, cage, regs, sh_next, dst);
+            if (after) NEXT_AT(after);
+        }
+#endif
         uint32_t da_off = vm->nursery_ptr;
         uint32_t arr_off = da_off + da_sz;
         vm->nursery_ptr = arr_off + 24u;
@@ -1055,7 +1105,8 @@ L_new_closure1_body: {
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0007.019#2.2 — after the ordinary closure and stack checks. */
 #define TRY_FIELD_READ(argc_, arg_) do { \
-    if ((uint32_t)(_fm->init_kind - FIELD_ARRAY_READ) <= FIELD_PUSH - FIELD_ARRAY_READ) { \
+    if ((uint32_t)(_fm->init_kind - FIELD_ARRAY_READ) <= FIELD_PUSH - FIELD_ARRAY_READ || \
+        ((argc_) == 1 && _fm->init_kind == LIMIT_GUARD)) { \
         uint32_t ticks = ibex_try_field_read(vm, cage, _fm, _fn_id, ov, argc_, arg_, budget, \
                                          _nxt, new_regs, regs + dst); \
         if (ticks) { budget -= ticks; NEXT_AT(ret_ip); } \
@@ -1208,7 +1259,12 @@ L_call_prop1_body: {
             } else if (nbid == BID_NUMBER_TO_FIXED) {
                 uint64_t result;
                 /* @ref LLP 0007.019#2.5 — reuse the guarded numeric formatter. */
-                if (ibex_try_call_w16_fast(vm, cage, nbid, ov, &a0, 1u, &result)) {
+#ifdef IBEX_DIRECT_METHOD_CALLS
+                int hit = ibex_try_number_to_fixed_fast(vm, cage, ov, &a0, 1u, &result);
+#else
+                int hit = ibex_try_call_w16_fast(vm, cage, nbid, ov, &a0, 1u, &result);
+#endif
+                if (hit) {
                     regs[dst] = result;
                     NEXT_AT(ret_ip);
                 }
@@ -1300,6 +1356,21 @@ L_call_prop2_body: {
                 TRY_CALL_CLOSURE(ov, a0, ret_ip, dst, step_len, 1u, 0, {
                     new_regs[0] = a1;
                 });
+#ifdef IBEX_DIRECT_METHOD_CALLS
+            } else if (nbid == BID_ARRAY_SLICE) {
+                /* @ref LLP 0007.016#2.4 — retain the live receiver and both bounds
+                 * for ordinary dispatch if the dense slice helper declines. */
+                slow_abuf[0] = a0; slow_abuf[1] = a1;
+                uint64_t result;
+                if (ibex_try_array_slice_fast(vm, cage, ov, slow_abuf, 2u, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ret_ip);
+                }
+                slow_callee = callee_v; slow_this = ov;
+                slow_args = slow_abuf; slow_argc = 2u;
+                slow_dst = dst; slow_ret_ip = ret_ip;
+                goto L_dispatch_native_miss;
+#endif
             } else if (__builtin_expect(nbid == BID_MATH_IMUL && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS), 0)) {
                 int32_t ia = js_to_i32(u64_to_f64(a0)), ib = js_to_i32(u64_to_f64(a1));
                 double d = (double)(int32_t)((uint32_t)ia * (uint32_t)ib);

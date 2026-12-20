@@ -1,0 +1,77 @@
+# Recover M6 RegExp and application time after shortening field reads
+
+**Status:** Open
+**Systems:** VM, JIT, macOS ARM64
+**Author:** Codex
+**Date:** 2026-12-19
+**Severity:** P0
+
+Against `fa4ab075`, the build with shorter field reads used 0.281% more CPU (0.172 to 0.404) on RegExp across 60 pairs. Total CPU across all eight fixed workloads fell 0.97%. Keep the improvements on the other workloads while recovering the RegExp and application costs below.
+
+| Workload | CPU, 120 pairs | CPU, 96 rounds of two copies each | In app, two copies each |
+|---|---:|---:|---:|
+| total | +0.070% (+0.011 to +0.114) | +0.009% (−0.034 to +0.068) | −0.289% (−0.301 to +0.005) |
+| prettier-format-js | +0.241% (+0.150 to +0.371) | +0.057% (+0.003 to +0.149) | +0.000% (+0.000 to +0.000) |
+| react-dom-ssr | +0.296% (+0.106 to +0.530) | +0.278% (+0.125 to +0.401) | +0.000% (+0.000 to +0.000) |
+| search-etl-minisearch | +0.473% (+0.329 to +0.602) | +0.290% (+0.206 to +0.454) | +0.000% (+0.000 to +0.000) |
+| server-position-feed | +0.837% (+0.384 to +1.152) | +0.967% (+0.686 to +1.042) | +1.048% (+0.872 to +1.209) |
+
+RegExp, React server rendering and the position feed each had identical compilation trace lines before and after the change. Comparing the same executable with both optimizations on and off on two hosts showed no clear RegExp difference. Check native code layout and startup as well as generated code. Recording the guard explicitly on the preceding store cost 1.10% on RegExp in a separate trial.
+
+Build both revisions with Rust 1.99.1 and `cargo build --locked --release -p ibex-cli --features jit --bin ibex3`. Use identical precompiled workloads with `--jit --print-fuel`. For the fixed V8-v7 workload include `--no-lockdown --max-heap-mb 512`. Verify output and fuel, warm each executable on each workload, then rotate the four paths from a random start every four rounds for 32 rounds per host. Divide the new copies’ summed time by the parent copies’ sum within each round. Intervals are individual 95% resampling limits. See the [measurements](../bench/js-engines-m6.md#reusing-checked-field-addresses-on-aarch64) and `fieldAddresses` in the [data file](../bench/results-js-engines-m6-jit-followup.json).
+
+## Follow-up after the forward jump change
+
+Relative to `481e6497`, the [forward jump change](../bench/js-engines-m6.md#following-a-forward-jump-after-an-array-filter) recovered 1.033% of in-app position-feed time across 120 pairs and 1.252% across 96 rounds of two copies each. These comparisons have a different baseline from the table above. The RegExp CPU interval included zero.
+
+Prettier used another 0.102% CPU (0.010 to 0.202) in the pairs and 0.093% (0.014 to 0.150) with copies. Its in-app median did not change. Check startup and code layout while retaining the position-feed gain. The 0.122% React CPU increase in pairs did not clearly repeat with copies. The access log took 0.249% more in-app time with copies, but its intervals included zero in the pairs and in a longer 160-iteration run. The same procedure above applies with 40 pairs and 32 rounds with copies per Mini. See `forwardJump` in the [data file](../bench/results-js-engines-m6-jit-followup.json).
+
+## Direct method calls after fc1c13a4
+
+The [direct calls for two native methods](../bench/js-engines-m6.md#direct-method-calls-on-the-exact-shop-page) saved 1.91% in the longer shop test and 0.20% in process CPU across all 13 applications. Preserve those gains while recovering the following costs relative to `fc1c13a4`. The table gives median paired changes and individual 95% bootstrap intervals on three M6 Minis.
+
+| Workload | First comparison | Separate comparison |
+|---|---:|---:|
+| RegExp CPU | +0.551% (+0.383 to +0.863) | +0.710% (+0.646 to +0.828) |
+| Splay CPU | +0.481% (+0.054 to +1.184) | +0.509% (+0.112 to +0.714) |
+| Access log in app | +0.519% (+0.200 to +0.856) | +0.364% (+0.120 to +0.630) |
+| GraphQL CPU | +0.104% (−0.038 to +0.154) | +0.333% (+0.219 to +0.442) |
+
+RegExp and Splay used 24 pairs each and 60 separate pairs each. The two applications used 120 pairs and 96 separate rounds with two identical copies per build. The GraphQL interval included zero in the first comparison. The longer access-log test also took 0.285% more time (+0.186 to +0.405) across 168 pairs. Compare using the `nativeMethodCalls` inputs in the [data file](../bench/results-js-engines-m6-jit-followup.json). JIT compilation traces matched for every workload. The individual effects of the two dispatch changes on RegExp and Splay remain uncertain.
+
+## Short string comparisons after cd4d7a3c
+
+Preserve the [PostCSS and React gains](../bench/js-engines-m6.md#short-string-comparisons-on-macos-arm64) while recovering the cost of protocol parsing and MiniSearch. Relative to `cd4d7a3c`, the table gives median paired changes in percent and individual 95% bootstrap intervals on three M6 Minis.
+
+| Application | CPU, 96 rounds of copies | In app, 192 rounds with higher precision | In app, 48 blocks of four rounds |
+|---|---:|---:|---:|
+| protocols-msgpack-xml-csv | +0.767% (+0.335 to +1.241) | +0.481% (+0.272 to +0.668) | +0.473% (+0.288 to +0.577) |
+| search-etl-minisearch | +0.124% (−0.203 to +0.430) | +0.319% (+0.143 to +0.520) | +0.376% (+0.173 to +0.643) |
+
+Use the same release builds and compiler flags as above. For the precise comparison replace the two calls to `Date.now()` around each timed workload with `__ibex_now_ms()` and use the same bytecode for both builds. Run two copies per build with equal-length names. In each group of four rounds, balance position and all ordered pairs of consecutive launches within rounds. Swap the names between builds after 32 rounds. Check both halves on each host. MiniSearch had only 414 observed string loads followed by short inequality branches on Mini D. Measure the effect of code layout as well as dispatch. The standard repeat also found a 0.713% increase in elapsed time for MiniSearch (0.247% to 1.360%). The `shortLiteralBranches` entry in the [data file](../bench/results-js-engines-m6-jit-followup.json) includes the raw samples, launch orders and hashes.
+
+## ARM64 method calls and comparisons after bb199125
+
+The [ARM64 method and comparison changes](../bench/js-engines-m6.md#shorter-method-calls-and-linked-list-comparisons-on-arm64) increased in-app time for the shop by 0.466% (+0.375 to +0.626) and the access log by 0.085% (+0.024 to +0.161) in 432 pairs with 128 timed iterations. Position-feed time fell 0.109% (−0.195 to −0.020). The RegExp increase of 0.270% in the initial 24 pairs did not repeat in 96 more pairs (+0.012%, −0.127 to +0.219).
+
+All three applications compiled zero functions in the ordinary probes. Using the same executables without `--jit` in 384 additional pairs gave +0.586% (+0.500 to +0.695) on the shop and +0.060% (−0.011 to +0.151) on the access log. The shop difference persists with code generation disabled. Check executable layout and compare the smaller mobile runtime separately. Reproduce from `armMethodEntryAndPredicates` in the [M6 data](../bench/results-js-engines-m6-jit-followup.json), using two warmups and 128 iterations of the three additional applications.
+
+## Short position-feed runs after 06e4e760
+
+With the [ARM64 edit-distance change](../bench/js-engines-m6.md#reusing-the-last-edit-distance-byte-on-arm64), position-feed time inside the application rose 1.77% (+0.67 to +2.70) across 132 paired rounds. A focused repeat over 672 pairs gave +1.23% (+0.61 to +2.17) in the app and +0.71% (+0.12 to +1.63) for the process. Both runs used two warmups and eight timed iterations. At 128 timed iterations, 432 pairs gave −0.56% (−1.03 to +0.07) in the app and −0.53% (−1.00 to −0.01) over the process.
+
+A separate 528-round rotation compared both releases with and without `--jit` at eight iterations. The in-app increase repeated with the JIT enabled (+1.24%, +0.62 to +1.70). With the JIT off the estimate was +0.13% (−0.52 to +0.77). The position feed does not run the edit-distance loop. Check the cost of entering the JIT on this short input. The experiment does not isolate a cause.
+
+The React TSX CPU increase in the first run (+0.59%) did not repeat (−0.15%, −0.54 to +0.34). See `byteRows.arm` in the [M6 measurements](../bench/results-js-engines-m6-jit-followup.json).
+
+## ARM64 field stores after 2b86cc25
+
+Recover GraphQL execution time while preserving the [Richards CPU reduction](../bench/js-engines-m6.md#reusing-object-checks-for-arm64-stores). GraphQL took 1.537% longer (+0.104 to +4.742) in 96 high-resolution pairs, then 0.308% longer (+0.170 to +0.510) in 480 more pairs. All three repeat estimates were positive. Only D excluded zero individually. The ordinary trace compiled two functions with 992 hot bytes and 216 cold bytes on each build. Compare the emitted code and repeat with the JIT off to isolate any effect of executable layout.
+
+The initial GraphQL and access-log process CPU increases were inconclusive over 480 more pairs, as was the apparent improvement inside React TSX. See `armGuardedStoresAndMethodProbes.repeatApps` and `repeatPrecision` in the [M6 measurements](../bench/results-js-engines-m6-jit-followup.json).
+
+## Forwarded constructors after f70d0655
+
+Recover Hono execution time while retaining the [RayTrace improvement](../bench/js-engines-m6.md#packing-three-numbers-in-forwarded-constructors-on-macos-arm64). With `--jit`, Hono took 0.466% longer (+0.005 to +0.725) in 96 high-resolution pairs and 0.234% longer (+0.084 to +0.364) in 480 more. The repeat estimates on D, E and F were +0.238%, +0.324% and +0.209%. The interval on E included zero.
+
+Neither executable compiled a function on the timed Hono input. The changed constructor entry requires a compiled caller. Another 480 pairs with JIT disabled gave +0.053% (−0.029 to +0.187). Compare the layout and instruction counts of interpreter dispatch and JIT hotness checks across both binaries. See `armForwardedNumericTriples.repeatPrecision` and `honoInterpreter` in the [M6 measurements](../bench/results-js-engines-m6-jit-followup.json).

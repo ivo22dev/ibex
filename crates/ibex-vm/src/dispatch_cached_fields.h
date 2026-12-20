@@ -77,6 +77,43 @@ IBEX_ALWAYS_INLINE int pop_array_element(uint8_t *cage, uint32_t off, uint64_t *
     return 1;
 }
 
+#ifdef IBEX_JIT
+/* @ref LLP 0007.019#2.2 — no JavaScript and no allocation. A miss
+ * must leave the entire call available for normal execution. */
+static __attribute__((unused, noinline)) int try_unary_predicate(
+    VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint64_t arg, uint64_t *out
+) {
+    uint64_t value;
+    uint32_t answer;
+    if (f->init_data == 0) {
+        if (!inline_pic_get_own_props(cage, vm->global_obj, f->ics, &value) ||
+            !ibex_rt_instanceof_fast(vm, cage, arg, value, &answer)) return 0;
+    } else {
+        uint32_t lit = vm->mod_strings[f->init_data - 1u];
+        if (!lit) return 0;
+        if (arg == ETAG_NULL || arg == ETAG_UNDEFINED) {
+            value = ETAG_UNDEFINED;
+        } else {
+            uint32_t shape;
+            if ((arg & PTAG_MASK) == PTAG_OBJECT) {
+                uint64_t hdr;
+                memcpy(&hdr, cage + (uint32_t)arg, 8);
+                if ((uint8_t)hdr != CELL_OBJECT) return 0;
+                shape = (uint32_t)(hdr >> 32);
+            } else if (arg < FIRST_TAG_BITS) shape = SYNTH_SHAPE_NUMBER;
+            else if ((arg & PTAG_MASK) == PTAG_STRING) shape = SYNTH_SHAPE_STRING;
+            else if ((arg & ETAG_MASK) == ETAG_BOOL) shape = SYNTH_SHAPE_BOOLEAN;
+            else return 0;
+            if (!inline_pic_get_proto_synth(vm, cage, shape, f->ics, &value)) return 0;
+        }
+        uint64_t tag = inline_typeof_val(vm, cage, value);
+        answer = (uint32_t)tag == lit || dispatch_str_strict_eq(vm, cage, tag, PTAG_STRING | lit);
+    }
+    *out = ETAG_BOOL | answer;
+    return 1;
+}
+#endif
+
 /* @ref LLP 0001#3.4 — a chain of own object reads starting at a global.
  * Keep intermediate receivers in registers for any later call or miss.
  * A closure's own slots belong to its separate properties object. */
@@ -123,12 +160,46 @@ IBEX_ALWAYS_INLINE const uint8_t *global_result(
 /* @ref LLP 0001#8 — charge the same entry tick as a getter frame.
  * Read only the verified straight-line prefix. Each matched opcode falls through
  * to the next instruction. A hole or an indexed property needs ordinary access. */
+#ifdef IBEX_JIT
+#define IBEX_GETTER_SOURCE(fm, code) (fm)
+static __attribute__((noinline)) int try_leaf_getter(
+    uint8_t *cage, uint64_t callee, uint64_t receiver, const FuncExecMeta *fm, uint64_t *value
+) {
+    const uint8_t *code = fm->code;
+#else
+/* The inline helper needs only the already verified instruction pointer. */
+#define IBEX_GETTER_SOURCE(fm, code) (code)
 IBEX_ALWAYS_INLINE int try_leaf_getter(uint8_t *cage, uint64_t callee, uint64_t receiver,
                                       const uint8_t *code, uint64_t *value) {
+#endif
     if (code[0] == OP_LOAD_THIS && code[2] == OP_RET && code[3] == code[1]) {
         *value = receiver;
         return 1;
     }
+#ifdef IBEX_JIT
+    /* @ref LLP 0001#8 — the getter's own cache guards the field.
+     * Loading the constant must leave the field register intact. */
+    if (code[0] == OP_LOAD_THIS && (code[2] == OP_GET_BY_ID8 || code[2] == OP_GET_BY_ID) && code[4] == code[1]
+        && (receiver & PTAG_MASK) == PTAG_OBJECT) {
+        const uint8_t *get = code + OP_LEN_LOAD_THIS;
+        const uint8_t *next = get + OP_LENGTHS[*get];
+        /* Both named reads end with the cache index. */
+        const uint8_t *slot = own_inline_slot(cage + (uint32_t)receiver, fm->ics + next[-1]);
+        if (!slot) return 0;
+        uint32_t sv;
+        memcpy(&sv, slot, 4);
+        if ((*next != OP_LOAD_ONE && *next != OP_LOAD_I8) || next[1] == get[1]) return 0;
+        const uint8_t *op = next + OP_LENGTHS[*next];
+        _Static_assert(OP_LEN_ADD == OP_LEN_SUB, "arithmetic width");
+        if ((*op != OP_ADD && *op != OP_SUB) || op[2] != get[1] || op[3] != next[1]
+            || op[OP_LEN_ADD] != OP_RET || op[OP_LEN_ADD + 1] != op[1]) return 0;
+        if ((sv & STAG_MASK) != STAG_SMI && (sv & STAG_MASK) != STAG_BOXED_DOUBLE) return 0;
+        double number = u64_to_f64(unpack_sv(cage, sv));
+        double delta = *next == OP_LOAD_ONE ? 1.0 : (double)(int8_t)next[2];
+        *value = f64_to_u64(*op == OP_ADD ? number + delta : number - delta);
+        return 1;
+    }
+#endif
     if (code[0] != OP_GET_UPVAL || code[3] != OP_GET_BY_IDX || code[1] != code[5]
         || code[7] != OP_RET || code[4] != code[8]) return 0;
     uint32_t capture;
@@ -207,7 +278,48 @@ IBEX_ALWAYS_INLINE int append_object(
 }
 #endif
 
+#if defined(IBEX_JIT) && ((defined(__x86_64__) && defined(__linux__)) || \
+    (defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)))
+/* @ref LLP 0001#3.4 — the first string load has committed. Stop at
+ * the first missing literal, constructor miss or uncached property. */
+IBEX_ALWAYS_INLINE const uint8_t *after_string_literal(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *next, uint8_t dst
+) {
+    uint32_t shape = SYNTH_SHAPE_STRING;
+    if (*next == OP_LOAD_STR8) {
+        uint32_t sp = vm->mod_strings[next[2]];
+        if (!sp) return next;
+        regs[next[1]] = PTAG_STRING | (uint64_t)sp;
+        next += OP_LEN_LOAD_STR8;
+        /* @ref LLP 0003#2 — the ordinary helper allocates a fresh RegExp
+         * with its default prototype, no own property table and lastIndex zero. */
+        if (*next != OP_CALL_BUILTIN || rd_u16(next + 2) != BID_REGEXP_CTOR || next[5] != 2)
+            return next;
+        uint64_t result;
+        if (!ibex_try_call_builtin_extra(vm, cage, BID_REGEXP_CTOR, regs + next[4], 2, &result))
+            return next;
+        dst = next[1];
+        regs[dst] = result;
+        next += OP_LEN_CALL_BUILTIN;
+        shape = SYNTH_SHAPE_REGEXP;
+    }
+    uint64_t value;
+    if (*next != OP_GET_BY_ID8 || next[2] != dst ||
+        !inline_pic_get_proto_synth(vm, cage, shape, ics + next[4], &value))
+        return next;
+    regs[next[1]] = value;
+    next += OP_LEN_GET_BY_ID8;
+    if (*next == OP_LOAD_STR8 && vm->mod_strings[next[2]]) {
+        regs[next[1]] = PTAG_STRING | (uint64_t)vm->mod_strings[next[2]];
+        next += OP_LEN_LOAD_STR8;
+    }
+    return next;
+}
+#endif
+
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#include "dispatch_map_lookup.h"
+
 /* @ref LLP 0032.003#2.3 — the cache identifies a slot. Reload its current
  * function before bypassing the ordinary property call. */
 IBEX_ALWAYS_INLINE uint32_t cached_map_method(
@@ -239,7 +351,47 @@ IBEX_ALWAYS_INLINE int try_cached_map_lookup(
 ) {
     uint32_t bid = cached_map_method(vm, cage, first, receiver);
     if (bid != BID_MAP_GET && bid != BID_MAP_HAS) return 0;
-    return ibex_jit_coll_lookup(vm, cage, receiver, &key, (bid << 16) | 1u, result);
+    if (try_map_key(vm, cage, receiver, key, bid, result)) return 1;
+    return ibex_try_coll_lookup_fast(vm, cage, receiver, &key, (bid << 16) | 1u, result);
+}
+
+/* @ref LLP 0001#3.4 — the first string would immediately replace a
+ * double backing. Both cells are young and the caller checked room for
+ * the larger double layout. Leave registers untouched on a miss. */
+IBEX_ALWAYS_INLINE const uint8_t *start_string_array(
+    VmState *vm, uint8_t *cage, uint64_t *regs, const uint8_t *next, uint8_t dst
+) {
+    const uint8_t *push = next;
+    uint32_t str;
+    if (*next == OP_LOAD_STR8) {
+        push += OP_LEN_LOAD_STR8;
+        if (*push != OP_ARRAY_PUSH || push[1] != dst || push[2] != next[1] || next[1] == dst)
+            return NULL;
+        str = vm->mod_strings[next[2]];
+        if (!str) return NULL;
+        regs[next[1]] = PTAG_STRING | str;
+    } else if (*next == OP_ARRAY_PUSH && next[1] == dst && next[2] != dst) {
+        uint64_t value = regs[next[2]];
+        if ((value & (PTAG_MASK | STAG_MASK)) != PTAG_STRING) return NULL;
+        str = (uint32_t)value;
+    } else return NULL;
+
+    const uint8_t *after = push + OP_LEN_ARRAY_PUSH;
+    uint32_t len = 1u, second = SV_EMPTY;
+    if (*after == OP_ARRAY_PUSH && after[1] == dst && after[2] == push[2]) {
+        ++len;
+        second = str | STAG_STRING;
+        after += OP_LEN_ARRAY_PUSH;
+    }
+    uint32_t off = vm->nursery_ptr;
+    const uint32_t cells[] = {
+        CELL_SV_ARRAY, 4, len, 0, str | STAG_STRING, second, SV_EMPTY, SV_EMPTY,
+        CELL_ARRAY | (1u << 16), len, vm->array_proto, off, 0, vm->empty_shape_id
+    };
+    memcpy(cage + off, cells, sizeof cells);
+    vm->nursery_ptr = off + sizeof cells;
+    regs[dst] = PTAG_OBJECT | (off + 32u);
+    return after;
 }
 
 /* @ref LLP 0001#3.4 — fill a fresh array from cached numeric fields.
@@ -326,9 +478,9 @@ static __attribute__((noinline)) const uint8_t *forward_index(
 }
 
 /* @ref LLP 0001#3.4 — GetLength has already published the length.
- * Only skip a comparison known to fall through and an own object read. */
+ * Start with an in-range fallthrough and an own object read. */
 static __attribute__((noinline)) const uint8_t *next_array_object(
-    const uint8_t *cage, uint64_t *regs, const uint8_t *ip,
+    const VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip,
     const uint8_t *arr, uint32_t meta, uint32_t len
 ) {
     const uint8_t *test = ip + OP_LEN_GET_LENGTH;
@@ -358,6 +510,54 @@ static __attribute__((noinline)) const uint8_t *next_array_object(
             next += OP_LEN_MOV;
         }
     }
+    /* @ref LLP 0001#3.4 — continue a numeric filter after the array
+     * read. Each instruction sees the current register file. A miss
+     * resumes at its own bytecode before any coercion or getter. */
+    while (*next == OP_GET_BY_ID8) {
+        uint64_t src = regs[next[2]];
+        if ((src & PTAG_MASK) != PTAG_OBJECT) break;
+        const uint8_t *slot = own_inline_slot(cage + (uint32_t)src, ics + next[4]);
+        if (!slot) break;
+        uint32_t field;
+        memcpy(&field, slot, 4);
+        if ((field & STAG_MASK) != STAG_BOXED_DOUBLE && (field & STAG_MASK) != STAG_SMI) break;
+        uint64_t value = unpack_sv(cage, field);
+        uint8_t atom = next[3];
+repeat_numeric_read:
+        regs[next[1]] = value;
+        next += OP_LEN_GET_BY_ID8;
+        if (*next == OP_LOAD_CONST_F64) {
+            regs[next[1]] = f64_to_u64(vm->consts[rd_u16(next + 2)]);
+            next += OP_LEN_LOAD_CONST_F64;
+        }
+        if (*next == OP_ADD || *next == OP_ADD_N) {
+            uint64_t a = regs[next[2]], b = regs[next[3]];
+            if (a >= FIRST_TAG_BITS || b >= FIRST_TAG_BITS) break;
+            regs[next[1]] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+            next += OP_LEN_ADD;
+        }
+        if (*next == OP_LOAD_I8) {
+            regs[next[1]] = f64_to_u64((double)(int8_t)next[2]);
+            next += OP_LEN_LOAD_I8;
+        }
+        /* Leave backedges and the JIT entry for an 'in' loop to dispatch. */
+        if (*next != OP_JLESS8 || (int8_t)next[3] <= 0 || next[next[3]] == OP_IN) break;
+        uint64_t a = regs[next[1]], b = regs[next[2]];
+        if (a >= FIRST_TAG_BITS || b >= FIRST_TAG_BITS) break;
+        if (u64_to_f64(a) < u64_to_f64(b)) {
+            next += next[3];
+            break;
+        }
+        next += OP_LEN_JLESS8;
+        /* @ref LLP 0001#3.4 — no guest call or heap write intervened.
+         * Recheck the live receiver since any destination can alias it. */
+        if (*next == OP_GET_BY_ID8 && next[3] == atom && regs[next[2]] == src) {
+            goto repeat_numeric_read;
+        }
+    }
+    /* @ref LLP 0001#3.4 — a short forward jump neither charges a
+     * backedge nor enters a JIT region. Follow at most one. */
+    if (*next == OP_JMP8 && (int8_t)next[1] > 0) return next + next[1];
     return next;
 }
 
@@ -495,6 +695,30 @@ static __attribute__((noinline)) int select_argument(
     return 1;
 }
 
+/* @ref LLP 0007.019#2.2 — only own data fields and a live numeric limit. */
+IBEX_ALWAYS_INLINE int within_limit(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint32_t receiver, uint64_t arg
+) {
+    if (arg >= FIRST_TAG_BITS) return 0;
+    const uint8_t *slot = own_inline_slot(cage + receiver, ics);
+    if (!slot) return 0;
+    uint32_t pos, shape;
+    memcpy(&pos, slot, 4);
+    if ((pos & STAG_MASK) != STAG_SMI) return 0;
+    uint32_t owner = field_object(cage, receiver, ics + 1);
+    if (!owner) return 0;
+    uint8_t *child = cage + owner;
+    uint64_t len;
+    if (*child != CELL_OBJECT) return 0;
+    memcpy(&shape, child + 4, 4);
+    const PicEntry *e = ics[2].entries;
+    if (shape == e->shape_id && (e->kind_epoch & 0xffu) == PIC_DATAVIEW_BYTE_LEN) {
+        if (shape != vm->dataview_shape_id ||
+            ibex_try_getter_entry(vm, cage, child, e, &len) != 1) return 0;
+    } else if (!inline_pic_get_own_props(cage, owner, ics + 2, &len)) return 0;
+    return len < FIRST_TAG_BITS && u64_to_f64(len) >= (double)((int32_t)pos >> 3) + u64_to_f64(arg);
+}
+
 __attribute__((noinline)) uint32_t ibex_try_field_read(
     VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t id,
     uint64_t receiver, uint32_t argc, uint64_t arg, uint32_t budget,
@@ -503,6 +727,11 @@ __attribute__((noinline)) uint32_t ibex_try_field_read(
     if (budget <= 1u || (receiver & PTAG_MASK) != PTAG_OBJECT || argc != f->num_params ||
         f->aot_fn || !vm->jit_fns || vm->jit_depth >= IBEX_AOT_MAX_DEPTH ||
         vm->jit_fns[id] || vm->jit_hotness[id] != 0xffffu) return 0;
+    if (f->init_kind == LIMIT_GUARD) {
+        if (!within_limit(vm, cage, f->ics, (uint32_t)receiver, arg)) return 0;
+        *out = ETAG_UNDEFINED;
+        return 1;
+    }
     if (f->init_kind >= FIELD_CHOICE && f->init_kind <= FIELD_NOT) {
         return try_field_comparison(vm, cage, f, (uint32_t)receiver, out);
     }

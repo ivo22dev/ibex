@@ -142,7 +142,43 @@ fn shared_argument_survives_nested_construction_and_replay() {
     check_traversal(src, 3, &["RECORD_REBUILD", "RECORD_CONTEXT"]);
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+// @ref LLP 0032.002#2.4 — both arms can rebuild a pair before the outer allocation.
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+fn nested_record_calls_preserve_field_order_and_resume_once() {
+    let src = r#"
+        function Pair(head, tail) { this.head = head; this.tail = tail }
+        var calls = 0;
+        function lift(x) { ++calls; return x + 1 }
+        function copy(p) {
+            if (p === null) return null;
+            let h = p.head;
+            let a = h instanceof Pair ? new Pair(lift(h.head), lift(h.tail)) : h;
+            let t = p.tail;
+            return new Pair(a, t === null ? null : new Pair(lift(t.head), lift(t.tail)));
+        }
+        let a = new Pair(1,2), b = new Pair(3,4), p = new Pair(a,b);
+        for (let i=0; i<20; ++i) {
+            let q = copy(p);
+            if (q===p || q.head===a || q.tail===b || q.head.tail!==3 || q.tail.head!==4) throw 1;
+        }
+        let reads = 0;
+        Object.defineProperty(a, "tail", {get() {
+            if (++reads===2) throw 77;
+            b.head = 20;
+            return 8;
+        }});
+        let q = copy(p);
+        if (q.head.tail!==9 || q.tail.head!==21) throw 2;
+        try { copy(p); throw 3 } catch (e) { if (e!==77) throw e }
+        p.head = 5; p.tail = null;
+        q = copy(p);
+        if (q.head!==5 || q.tail!==null || reads!==2 || calls!==85 || copy(null)!==null) throw 4;
+    "#;
+    check_traversal(src, 3, &["RECORD_REBUILD", "NESTED_RECORD"]);
+}
+
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn check_traversal(src: &str, id: usize, switches: &[&str]) {
     use ibex_compile::{CompileOptions, compile_source};
     use ibex_vm::{RunOutcome, Vm, VmConfig};
@@ -951,13 +987,25 @@ fn compact_cost_credits_only_live_direct_reads() {
 pub(super) fn initialized_result(code: &[DecodedInst]) -> bool {
     use DecodedOp::*;
     let Some(Ret(out)) = code.last().map(|d| d.op) else { return false };
-    cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
-        && code.len() <= 96
-        && code.windows(2).any(|p| matches!(
-            (p[0].op, p[1].op),
-            (Construct { dst, argc: 0, .. }, PutById { obj, .. }) if dst == out && obj == out
-        ))
-        && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none()
+    if !cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) || code.len() > 96 {
+        return false;
+    }
+    let mut after_construct = None;
+    let (mut writes, mut returns) = (0, 0);
+    for (i, d) in code.iter().enumerate() {
+        match d.op {
+            Construct { dst, argc: 0, .. } if dst == out => after_construct = Some(i + 1),
+            PutById { obj, .. } if obj == out && after_construct.is_some() => {
+                if after_construct == Some(i) {
+                    return std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none();
+                }
+                writes += 1;
+            }
+            Ret(r) if r == out && after_construct.is_some() => returns += 1,
+            _ => {}
+        }
+    }
+    writes >= 2 && returns >= 2 && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none()
 }
 
 // @ref LLP 0032.002#2.4 — check work in the entry block before the paths split.
@@ -969,8 +1017,24 @@ pub(crate) fn branches_on_result(h: &HirFunction) -> bool {
         return false;
     }
     let Some(first) = h.blocks.first() else { return false };
-    let Terminator::Branch { cond, .. } = first.term else { return false };
-    if !matches!(h.inst(cond).op, HirOp::F64Cmp { .. }) { return false; }
+    let Terminator::Branch { cond, then_bb, else_bb, .. } = first.term else { return false };
+    let HirOp::F64Cmp { a, b, .. } = h.inst(cond).op else { return false };
+    // @ref LLP 0032.002#2.4 — a numeric call can skip filling the result.
+    // Compare SSA identities so reused bytecode registers don't qualify.
+    if [a, b].into_iter().any(|v| matches!(h.inst(v).op, HirOp::GuardNum { val, .. }
+        if matches!(h.inst(val).op, HirOp::Call { .. } | HirOp::CallProp { .. })))
+    {
+        for bb in [then_bb, else_bb] {
+            let Terminator::Return(out) = h.blocks[bb.0 as usize].term else { continue };
+            if matches!(&h.inst(out).op, HirOp::Construct { args, .. } if args.is_empty())
+                && h.blocks.iter().any(|b| b.id != bb && matches!(b.term, Terminator::Return(v) if v == out))
+                && h.insts.iter().filter(|i| !i.dead && matches!(i.op, HirOp::PutById { obj, .. } if obj == out))
+                    .nth(1).is_some()
+            {
+                return std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none();
+            }
+        }
+    }
     let mut math = 0;
     let mut initialized = false;
     for id in &first.insts {

@@ -25,6 +25,8 @@ impl Arm64Emitter<'_> {
 
     fn put_loaded_slot(&mut self, offset: u32, miss: Label) {
         let mut a = Arm64Asm::new(&mut self.buf);
+        // Only the helper needs the upper half of the receiver offset cleared.
+        a.mov_w(2, 2);
         a.mov_x(0, X_VM);
         a.mov_x(1, X_CAGE);
         a.mov_imm64(3, u64::from(offset));
@@ -165,19 +167,16 @@ impl Arm64Emitter<'_> {
         };
         self.writable_header(obj, false, miss);
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_imm64(X_SCR3, u64::from(cap));
-        a.cmp_w(X_SCR1, X_SCR3);
+        a.cmp_w_const(X_SCR1, X_SCR3, cap);
         a.b_cond(ArmCond::Ne, miss);
         a.ldr_w(X_SCR1, X_SCR2, 4);
-        a.mov_imm64(X_SCR3, u64::from(shape_id));
-        a.cmp_w(X_SCR1, X_SCR3);
+        a.cmp_w_const(X_SCR1, X_SCR3, shape_id);
         a.b_cond(ArmCond::Ne, miss);
         a.ldr_w(2, X_SCR2, OBJ_OFF_OVERFLOW as u32);
         a.cbz_w(2, miss);
         a.add_x(X_SCR0, X_CAGE, 2);
         a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
-        a.mov_imm64(X_SCR3, u64::from(slot));
-        a.cmp_w(X_SCR1, X_SCR3);
+        a.cmp_w_const(X_SCR1, X_SCR3, u32::from(slot));
         a.b_cond(ArmCond::Ls, miss);
         self.put_slot(SVA_OFF_DATA as u32 + 4 * u32::from(slot), val, miss);
         #[cfg(test)]
@@ -196,8 +195,7 @@ impl Arm64Emitter<'_> {
         let miss = self.alloc_deopt_stub(deopt);
         self.load_field_bits(obj, slot, overflow.then_some(miss));
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_imm64(X_SCR1, u64::from(SV_TAG_MASK));
-        a.and_w(X_SCR1, X_SCR0, X_SCR1);
+        a.and_w_low_three(X_SCR1, X_SCR0);
         a.cmp_w_imm(X_SCR1, SV_TAG_SMI);
         a.b_cond(ArmCond::Ne, miss);
         a.asr_w_imm(X_SCR0, X_SCR0, 3);
@@ -223,10 +221,26 @@ impl Arm64Emitter<'_> {
         TEMPLATE.set(true);
     }
 
+    // @ref LLP 0032.001#2.3 — mirror pack_sv_noalloc. FJCVTZS sets Z
+    // only for an exact i32, excluding -0 and all NaN-boxed tags.
+    fn store_number(a: &mut Arm64Asm<'_>, offset: u32, slow: Label) {
+        a.fmov_d_x(D_SCR0, 4);
+        a.fjcvtzs_w_d(5, D_SCR0);
+        a.b_cond(ArmCond::Ne, slow);
+        // The signed payload must survive losing three high bits.
+        a.lsl_w_imm(6, 5, 3);
+        a.asr_w_imm(7, 6, 3);
+        a.cmp_w(5, 7);
+        a.b_cond(ArmCond::Ne, slow);
+        a.add_x_imm(6, 6, SV_TAG_SMI);
+        a.str_w(6, X_SCR2, offset);
+    }
+
     // @ref LLP 0032.001#2.3 — the guard leaves the live object address in X_SCR2.
     fn inline_value(&mut self, offset: u32, val: ValId, miss: Label) -> bool {
+        let boxed = matches!(self.hir.inst(val).op, HirOp::BoxF64(_));
         if !cfg!(target_os = "macos")
-            || matches!(self.hir.inst(val).op, HirOp::BoxF64(_))
+            || (boxed && !self.use_jscvt)
             || std::env::var_os("IBEX_JIT_NO_SLOT_REF").is_some()
         {
             return false;
@@ -247,14 +261,42 @@ impl Arm64Emitter<'_> {
         }
         // W2 still holds the container offset. Keep X4 intact for
         // the general packer if the tag or generation check fails.
-        #[cfg(all(test, target_os = "macos"))]
-        REFERENCE_WRITE.set(true);
         self.load_gp(4, val);
         let mut a = Arm64Asm::new(&mut self.buf);
         let slow = a.buf.new_label();
         let done = a.buf.new_label();
-        Self::check_reference(&mut a, 4, slow, miss, slow);
-        a.str_w(4, X_SCR2, offset);
+        if boxed {
+            #[cfg(all(test, target_os = "macos"))]
+            NUMBER_WRITE.set(true);
+            Self::store_number(&mut a, offset, slow);
+        } else {
+            #[cfg(all(test, target_os = "macos"))]
+            REFERENCE_WRITE.set(true);
+            let other = if self.use_jscvt {
+                a.buf.new_label()
+            } else {
+                slow
+            };
+            Self::check_reference(&mut a, 4, other, miss, slow);
+            a.str_w(4, X_SCR2, offset);
+            if self.use_jscvt {
+                a.buf.set_section(Section::Far);
+                a.buf.bind(other);
+                // @ref LLP 0032.001#2.3 — null is a frequent end of a link.
+                // Compare the entire tag before trying a numeric conversion.
+                let numeric = a.buf.new_label();
+                a.mov_imm64(5, VAL_ETAG_NULL);
+                a.cmp_x(4, 5);
+                a.b_cond(ArmCond::Ne, numeric);
+                a.mov_imm64(5, u64::from(ibex_value::SmallValue::NULL.0));
+                a.str_w(5, X_SCR2, offset);
+                a.b(done);
+                a.buf.bind(numeric);
+                Self::store_number(&mut a, offset, slow);
+                a.b(done);
+                a.buf.set_section(Section::Hot);
+            }
+        }
         a.buf.bind(done);
         a.buf.set_section(Section::Far);
         a.buf.bind(slow);
@@ -264,6 +306,19 @@ impl Arm64Emitter<'_> {
         true
     }
 
+    // @ref LLP 0032.001#2.3 — the guard must still describe the live object.
+    // Limit compile time on long blocks. Older guards use the full header check.
+    fn recent_shape_guard(&self, obj: ValId, prefix: &[InstId]) -> bool {
+        prefix
+            .iter()
+            .rev()
+            .take(16)
+            .map(|id| &self.hir.insts[id.0 as usize])
+            .filter(|inst| !inst.dead)
+            .take_while(|inst| inst.op.effect().is_pure_for_gvn())
+            .any(|inst| inst.val == obj)
+    }
+
     pub(super) fn store_field(
         &mut self,
         obj: ValId,
@@ -271,6 +326,7 @@ impl Arm64Emitter<'_> {
         val: ValId,
         deopt: u32,
         integer: bool,
+        prefix: &[InstId],
     ) {
         let miss = self.alloc_deopt_stub(deopt);
         let shape = match self.hir.inst(obj).op {
@@ -288,17 +344,30 @@ impl Arm64Emitter<'_> {
                 return;
             }
         };
-        self.writable_header(obj, shape.is_none(), miss);
-        let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_w(2, 2);
-        a.mov_imm64(X_SCR3, u64::from(slot));
-        a.cmp_w(X_SCR1, X_SCR3);
-        a.b_cond(ArmCond::Ls, miss);
-        if let Some(shape_id) = shape {
-            a.ldr_w(X_SCR1, X_SCR2, 4);
-            a.mov_imm64(X_SCR3, u64::from(shape_id));
-            a.cmp_w(X_SCR1, X_SCR3);
+        if shape.is_some() && self.recent_shape_guard(obj, prefix) {
+            // Only an adjacent guard leaves the address live. X2 must also
+            // contain the receiver for the barrier and the helper path.
+            let adjacent = self.checked_address(obj).is_some();
+            self.load_gp(2, obj);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            if !adjacent {
+                a.add_x_uxtw(X_SCR2, X_CAGE, 2);
+            }
+            a.ldr_w(X_SCR1, X_SCR2, 0);
+            a.tst_write_flags(X_SCR1);
             a.b_cond(ArmCond::Ne, miss);
+            #[cfg(all(test, target_os = "macos"))]
+            REUSED_GUARD.set(true);
+        } else {
+            self.writable_header(obj, shape.is_none(), miss);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            a.cmp_w_const(X_SCR1, X_SCR3, u32::from(slot));
+            a.b_cond(ArmCond::Ls, miss);
+            if let Some(shape_id) = shape {
+                a.ldr_w(X_SCR1, X_SCR2, 4);
+                a.cmp_w_const(X_SCR1, X_SCR3, shape_id);
+                a.b_cond(ArmCond::Ne, miss);
+            }
         }
         let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot);
         if integer {
@@ -353,7 +422,51 @@ thread_local! {
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
     static REFERENCE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REUSED_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NUMBER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESULT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn early_return_keeps_the_constructed_result_and_writes_once() {
+    use super::packed::tests::run;
+    let src = r#"
+      var builds=0, calls=0, writes=0;
+      function Row(){ ++builds; }
+      function score(x){ ++calls; return x*2; }
+      function make(x,f) {
+        var row=new Row();
+        var n=f(x);
+        if(n<=0) return row;
+        var y=(n+1)*(x+2)-3;
+        row.key=x;
+        row.value=y;
+        return row;
+      }
+      function check(f,x){
+        try {
+          var r=make(x,f);
+          print(r instanceof Row,r.key,r.value,builds,calls,writes);
+        } catch(e){ print(e,builds,calls,writes); }
+      }
+      for(var i=0;i<60;i++) check(score,i%5);
+      check(function(x){ ++calls; throw x; },7);
+      check(function(x){ ++calls; return "0"; },8);
+      Object.defineProperty(Row.prototype,"value",{set:function(v){ ++writes; throw v; }});
+      check(score,9);
+      check(score,0);
+      Row=function(){ ++builds; return {set key(v){ ++writes; }}; };
+      check(score,10);
+      check(score,0);
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        RESULT_WRITE.set(false);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled() && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none() {
+        assert!(RESULT_WRITE.get());
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -406,6 +519,53 @@ fn numeric_result_keeps_effects_across_a_cold_global_and_replaced_constructor() 
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
+fn reference_barrier_only_defers_old_to_young_edges() {
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    let slow = a.buf.new_label();
+    let done = a.buf.new_label();
+    let saved = exit::SavedPairs::new(&[], 0);
+    saved.enter(&mut a, 0);
+    a.mov_x(X_VM, 0);
+    Arm64Emitter::check_reference(&mut a, 3, slow, slow, slow);
+    a.mov_x(0, 3);
+    a.b(done);
+    a.buf.bind(slow);
+    a.mov_x(0, X_ZR);
+    a.buf.bind(done);
+    saved.leave(&mut a, 0);
+    a.ret();
+    let code = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+    // SAFETY: this AAPCS64 stub preserves pinned registers and reads only
+    // two words in state. Neither synthetic object offset is dereferenced.
+    let probe: unsafe extern "C" fn(*const u32, u64, u64, u64) -> u64 =
+        unsafe { core::mem::transmute(code) };
+    let mut state = [0u32; VM_OFF_NURSERY_SIZE / 4 + 1];
+    let start = 0x8000_0000u32;
+    state[VM_OFF_NURSERY_START / 4] = start;
+    let offsets = [start - 8, start, start + 8, start + 16, 0xffff_fff8];
+    for size in [0, 16] {
+        state[VM_OFF_NURSERY_SIZE / 4] = size;
+        let young = start..start + size;
+        for owner in offsets {
+            for child in offsets {
+                let receiver = VAL_PTAG_OBJECT | u64::from(owner);
+                let value = VAL_PTAG_OBJECT | u64::from(child);
+                let defer = !young.contains(&owner) && young.contains(&child);
+                let result = unsafe { probe(state.as_ptr(), 0, receiver, value) };
+                assert_eq!(
+                    result,
+                    if defer { 0 } else { value },
+                    "{size} {owner} {child}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
 fn guarded_field_stores_preserve_references_and_recheck_the_receiver() {
     use super::packed::tests::run;
     let src = r#"
@@ -423,20 +583,56 @@ fn guarded_field_stores_preserve_references_and_recheck_the_receiver() {
         key = update(row, item, key);
         print(row.next === item, row.next.id, row.last, key);
       }
-      var values = [row, null, void 0, true, -0, 0.25, 268435456, "leaf", 21n, Symbol()];
+      var values = [row, null, 0, null, void 0, false, row, true, -0, 0.25, 268435455, 268435456,
+                    -268435456, -268435457, NaN, Infinity, "leaf", 21n, Symbol()];
       for (var j = 0; j < values.length; j++) {
         update(row, values[j], j);
         print(Object.is(row.next, values[j]), row.last);
       }
+      var frozen = Object.freeze({next:row, last:true});
+      try { update(frozen, null, key); } catch (e) { print(e.name); }
+      print(frozen.next === row, frozen.last);
       Object.defineProperty(row, "next", {set:function(x){ if (++hits === 2) throw x; }});
-      try { update(row, 99, key); } catch (e) { print(e, hits); }
+      try { update(row, null, key); } catch (e) { print(e, hits); }
     "#;
     for step in [1, 7, 19, 53, u64::MAX] {
         REFERENCE_WRITE.set(false);
+        REUSED_GUARD.set(false);
         assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
     }
     if enabled() && std::env::var_os("IBEX_JIT_NO_SLOT_REF").is_none() {
         assert!(REFERENCE_WRITE.get());
+        assert!(REUSED_GUARD.get());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn numeric_field_stores_preserve_signed_zero_and_smi_boundaries() {
+    use super::packed::tests::run;
+    let src = r#"
+      function put(row, x) {
+        for (var k = 0; k < 3; k++) row.value = x * 2;
+        return row.value;
+      }
+      var row = {value:0};
+      for (var i = 0; i < 96; i++) print(put(row, i - 48));
+      var edge = [-134217728.5, -134217728, -0, 0, 0.125, 134217727.5,
+                  134217728, 2147483648, NaN, Infinity, -Infinity];
+      for (var j = 0; j < edge.length; j++) {
+        var x = edge[j];
+        print(Object.is(put(row, x), x * 2), Object.is(row.value, x * 2));
+      }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        NUMBER_WRITE.set(false);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled()
+        && ibex_vm::simd::has_hw_jscvt()
+        && std::env::var_os("IBEX_JIT_NO_SLOT_REF").is_none()
+    {
+        assert!(NUMBER_WRITE.get());
     }
 }
 

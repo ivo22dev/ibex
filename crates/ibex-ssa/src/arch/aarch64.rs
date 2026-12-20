@@ -21,7 +21,7 @@ use super::aarch64_enc::{
 };
 use super::{CodeBuf, CompiledCode, Label, Section, TargetArch};
 use crate::abi::*;
-use crate::hir::{CmpOp, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, Terminator, ValId};
+use crate::hir::{CmpOp, HirFunction, HirInst, HirOp, InstId, IntBinOp, NumBinOp, Repr, Terminator, ValId};
 use crate::lir::{LirFunction, Loc, ParMove, resolve_parcopy};
 use ibex_vm::jit_rt::JitHelperId;
 
@@ -143,16 +143,18 @@ pub fn emit_aarch64(
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
             && (result_branch || indexed::reads_call_result(hir)
-                // @ref LLP 0032.002#2.1 — keep saved calls feeding a construction in native code.
-                || cfg!(target_os = "macos") && crate::build_calls::returns_derived_record(hir)
+                || hir.factory_loop && crate::build_calls::nested_calls(hir)
+                // @ref LLP 0032.002#2.1 — saved calls in construction and collection loops.
+                || cfg!(target_os = "macos") && (crate::build_calls::returns_derived_record(hir)
+                    || hir.num_ics >= 4 && crate::build_calls::repeated_collection_reads(hir))
                 || crate::build_cfg::compares_records(hir)
                 || crate::build_cfg::updates_fields(hir) || crate::build_cfg::rebuilds_pair(hir)
-                || packed_doubles()
-                && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
+                || packed_doubles() && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
     };
     em.emit_prologue();
+    let nullish = type_test::nullish_branches(hir);
     for bi in 0..hir.blocks.len() {
-        em.emit_block(bi)?;
+        em.emit_block(bi, nullish.get(bi).copied().flatten())?;
     }
     let deopt_stubs = em.emit_all_deopt_stubs();
     let (bytes, hot_len) = em.buf.finish()?;
@@ -220,8 +222,8 @@ impl<'a> Arm64Emitter<'a> {
         a.mov_x(X_FP, 1);
         a.mov_x(X_OUT, 2);
         a.ldr_x(X_CAGE, X_VM, VM_OFF_CAGE_BASE as u32);
-        a.ldr_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
         if nroots > 0 {
+            a.ldr_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
             let need = nroots * 8;
             a.add_x_imm(X_SCR0, X_ROOTS, need);
             a.ldr_x(X_SCR1, X_VM, VM_OFF_JIT_ROOT_END as u32);
@@ -241,7 +243,12 @@ impl<'a> Arm64Emitter<'a> {
             let mut a = Arm64Asm::new(&mut self.buf);
             a.str_x(X_SCR0, X_VM, VM_OFF_JIT_ROOT_SP as u32);
             a.mov_imm64(X_SCR1, VAL_ETAG_UNDEFINED);
-            for s in 0..nroots {
+            // @ref LLP 0029#3.1 — STP accepts pair offsets through 504 bytes.
+            let pairs = (nroots / 2).min(32);
+            for i in 0..pairs {
+                a.stp_x(X_SCR1, X_SCR1, X_ROOTS, i * 16);
+            }
+            for s in pairs * 2..nroots {
                 a.str_x(X_SCR1, X_ROOTS, s * 8);
             }
         }
@@ -269,23 +276,38 @@ impl<'a> Arm64Emitter<'a> {
         a.ret();
     }
 
+    // @ref LLP 0032.002#2.2 — no intervening instruction or label. The store
+    // of the tagged value can use X_TMP for addressing, but preserves X_SCR2.
+    fn checked_address(&self, obj: ValId) -> Option<u32> {
+        if !matches!(self.adjacent_store(obj), Some(StoreSource::Gp(X_SCR0)))
+            || !matches!(self.hir.inst(obj).op, HirOp::GuardObjShape { .. })
+        {
+            return None;
+        }
+        #[cfg(all(test, unix, feature = "jit", target_arch = "aarch64"))]
+        fields::EMITTED.set(fields::EMITTED.get() | 128);
+        Some(X_SCR2)
+    }
+
     fn load_field_bits(&mut self, obj: ValId, slot: u16, overflow: Option<Label>) {
-        self.load_gp(X_SCR0, obj);
+        let address = self.checked_address(obj).unwrap_or_else(|| {
+            self.load_gp(X_SCR0, obj);
+            Arm64Asm::new(&mut self.buf).add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
+            X_SCR0
+        });
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
-        let base = if let Some(miss) = overflow {
-            a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_OVERFLOW as u32);
+        let (base, offset) = if let Some(miss) = overflow {
+            a.ldr_w(X_SCR0, address, OBJ_OFF_OVERFLOW as u32);
             a.cbz_w(X_SCR0, miss);
             a.add_x(X_SCR0, X_CAGE, X_SCR0);
             a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
-            a.mov_imm64(X_SCR2, u64::from(slot));
-            a.cmp_w(X_SCR1, X_SCR2);
+            a.cmp_w_const(X_SCR1, X_SCR2, u32::from(slot));
             a.b_cond(ArmCond::Ls, miss);
-            SVA_OFF_DATA
+            (X_SCR0, SVA_OFF_DATA)
         } else {
-            OBJ_OFF_SLOTS
+            (address, OBJ_OFF_SLOTS)
         };
-        a.ldr_w(X_SCR0, X_SCR0, base as u32 + 4 * u32::from(slot));
+        a.ldr_w(X_SCR0, base, offset as u32 + 4 * u32::from(slot));
     }
 
     // @ref LLP 0032.002#2.2 — always store the value, including any traced root.
@@ -597,7 +619,7 @@ impl<'a> Arm64Emitter<'a> {
         self.buf.bind(lbl_done);
     }
 
-    fn emit_block(&mut self, bi: usize) -> Result<(), String> {
+    fn emit_block(&mut self, bi: usize, nullish: Option<ValId>) -> Result<(), String> {
         self.buf.set_section(Section::Hot);
         let lbl = self.bb_labels[bi];
         self.buf.bind(lbl);
@@ -616,10 +638,10 @@ impl<'a> Arm64Emitter<'a> {
             self.distance_row(row);
         }
         let inst_ids = self.hir.blocks[bi].insts.clone();
-        for iid in inst_ids {
+        for (at, iid) in inst_ids.iter().enumerate() {
             let inst = self.hir.insts[iid.0 as usize].clone();
-            if !inst.dead {
-                self.emit_inst(&inst)?;
+            if !inst.dead && Some(inst.val) != nullish {
+                self.emit_inst(&inst, &inst_ids[..at])?;
             }
         }
         match self.hir.blocks[bi].term.clone() {
@@ -655,9 +677,13 @@ impl<'a> Arm64Emitter<'a> {
                 then_backedge,
                 else_backedge,
             } => {
-                self.load_gp(X_SCR0, cond);
                 let lbl_else = self.buf.new_label();
-                Arm64Asm::new(&mut self.buf).cbz_w(X_SCR0, lbl_else);
+                if nullish == Some(cond) {
+                    self.branch_if_present(cond, lbl_else);
+                } else {
+                    self.load_gp(X_SCR0, cond);
+                    Arm64Asm::new(&mut self.buf).cbz_w(X_SCR0, lbl_else);
+                }
                 self.emit_edge_moves(then_bb.0 as usize, &then_args);
                 if then_backedge {
                     let target_pc = self.hir.blocks[then_bb.0 as usize].bc_pc;
@@ -683,7 +709,7 @@ impl<'a> Arm64Emitter<'a> {
         Ok(())
     }
 
-    fn emit_inst(&mut self, inst: &crate::hir::HirInst) -> Result<(), String> {
+    fn emit_inst(&mut self, inst: &HirInst, _prefix: &[InstId]) -> Result<(), String> {
         let dst = inst.val;
         match &inst.op {
             HirOp::EntryReg(r) => {
@@ -703,8 +729,7 @@ impl<'a> Arm64Emitter<'a> {
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
                     a.ldr_w(X_SCR0, X_VM, VM_OFF_GLOBAL_OBJ as u32);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                    a.orr_x(X_SCR0, X_SCR0, X_SCR1);
+                    a.movk_x(X_SCR0, (VAL_PTAG_OBJECT >> 48) as u16, 48);
                 }
                 self.store_gp(dst, X_SCR0);
             }
@@ -858,32 +883,10 @@ impl<'a> Arm64Emitter<'a> {
             } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 self.load_gp(X_SCR0, *val);
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    // @ref LLP 0032.001#2.3 — an exact overflow capacity also bounds inline slots.
-                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
-                    a.b_cond(ArmCond::Ne, dlbl);
-                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
-                    a.ldrb_w(X_SCR1, X_SCR2, 0);
-                    a.cmp_w_imm(X_SCR1, CELL_OBJECT as u32);
-                    a.b_cond(ArmCond::Ne, dlbl);
-                    let exact = self.hir.overflow_caps.get(shape_id).copied();
-                    if exact.is_some() || *min_inline_cap != 0 {
-                        a.ldr_w(X_SCR1, X_SCR2, 0);
-                        a.lsr_w_imm(X_SCR1, X_SCR1, 16);
-                        if let Some(cap) = exact {
-                            if cap < u32::from(*min_inline_cap) { a.b(dlbl); }
-                            a.cmp_w_const(X_SCR1, X_SCR3, cap);
-                            a.b_cond(ArmCond::Ne, dlbl);
-                        } else {
-                            a.cmp_w_const(X_SCR1, X_SCR3, u32::from(*min_inline_cap));
-                            a.b_cond(ArmCond::Cc, dlbl);
-                        }
-                    }
-                    a.ldr_w(X_SCR1, X_SCR2, 4);
-                    a.cmp_w_const(X_SCR1, X_SCR3, *shape_id);
-                    a.b_cond(ArmCond::Ne, dlbl);
-                }
+                let exact = self.hir.overflow_caps.get(shape_id).copied();
+                let global = matches!(self.hir.inst(*val).op, HirOp::LoadGlobal);
+                Arm64Asm::new(&mut self.buf).guard_shape(*shape_id, *min_inline_cap, exact, global, dlbl);
+                // Keep the tagged value in X_SCR0 and the checked address in X_SCR2.
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::GuardBounds { idx, len, deopt } => {
@@ -1024,15 +1027,16 @@ impl<'a> Arm64Emitter<'a> {
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::StoreObjSlot { obj, slot, val, deopt } if self.can_store_field(*deopt) => {
-                self.store_field(*obj, *slot, *val, *deopt, false);
+                self.store_field(*obj, *slot, *val, *deopt, false, _prefix);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::StoreObjSlotI32 { obj, slot, val, deopt } if self.can_store_field(*deopt) => {
-                self.store_field(*obj, *slot, *val, *deopt, true);
+                self.store_field(*obj, *slot, *val, *deopt, true, _prefix);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::PutById { obj, atom, ic, val, deopt }
-                if self.direct_stores || self.result_branch && self.can_store_field(*deopt) => {
+                if self.direct_stores || (self.result_branch || self.cold_calls && self.hir.factory_loop)
+                    && self.can_store_field(*deopt) => {
                 self.cached_store(*obj, *atom, *ic, *val, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
@@ -1346,13 +1350,8 @@ impl<'a> Arm64Emitter<'a> {
             HirOp::TaggedIsNullish(val) => {
                 self.load_gp(X_SCR0, *val);
                 let mut a = Arm64Asm::new(&mut self.buf);
-                a.mov_imm64(X_SCR1, VAL_ETAG_UNDEFINED);
-                a.cmp_x(X_SCR0, X_SCR1);
-                a.cset_w(X_SCR2, ArmCond::Eq);
-                a.mov_imm64(X_SCR1, VAL_ETAG_NULL);
-                a.cmp_x(X_SCR0, X_SCR1);
+                a.test_nullish(X_SCR0, X_SCR1);
                 a.cset_w(X_SCR0, ArmCond::Eq);
-                a.orr_w(X_SCR0, X_SCR0, X_SCR2);
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::ToTruthy(val) => {

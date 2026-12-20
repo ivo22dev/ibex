@@ -2,6 +2,84 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## Android after Exact updated to d35921cb
+
+**Keep the interpreter on Android.** [Exact #6996](https://github.com/expo/exact/pull/6996) updated both lockfiles to [Ibex `d35921cb`](https://github.com/expo/ibex/commit/d35921cbd35b9859e72d8d1b95127e56ab347948). At [Exact `b21de897`](https://github.com/expo/exact/commit/b21de897fa4a3a6a748cbbe089b194b3d4c100f6), the locked runtime trees for both Android packages and the iOS session still include SIMD, host time zones and web APIs. They exclude JIT support, Node-API, libuv and the compiler.
+
+The shop page, native React TSX and React server rendering each compiled zero functions on both phones. Enabling the JIT increased mean peak resident memory for those three workloads by about 7% on both phones, with no clear benefit in elapsed time. Across all 13 applications the JIT saved time, driven by MiniSearch and Delaunay/RBush. Removing those two left no clear elapsed-time difference on either phone.
+
+On the **Exact shop page alone**, the median process peak rose from 9,562 to 10,264 KiB on Pixel 5 and from 10,256 to 10,930 KiB on Pixel 10a. The median paired increases were 7.4% (6.9 to 7.7) and 6.8% (6.2 to 7.3). Elapsed time changed by +16.1% (−4.3 to +86.9) and +0.1% (−6.8 to +1.8). The Pixel 5 run in particular leaves considerable uncertainty about latency.
+
+We repeated the [locked dependency check](#android-interpreter-and-experimental-jit-on-december-18) at [Exact `af85d555`](https://github.com/expo/exact/commit/af85d5556f6c4d68771b6974403001cd9237c93a). Both lockfiles still pin `d35921cb`, and the three mobile targets retain the same VM features and exclusions. These figures use the same 36 paired rounds per phone.
+
+| Experimental JIT relative to the interpreter | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Exact shop and React, total elapsed time | +1.5% (−9.2 to +10.4) | +1.7% (−1.9 to +4.9) |
+| Exact shop and React, total CPU time | −1.5% (−11.1 to +11.0) | +2.2% (−1.7 to +5.1) |
+| Exact shop and React, mean peak resident memory | +6.7% (+6.4 to +6.8) | +6.8% (+6.6 to +7.1) |
+| Exact shop and React, in-app time | +11.8% (−3.7 to +26.8) | +3.9% (+0.2 to +5.8) |
+| MiniSearch and Delaunay/RBush, in-app time | −31.1% (−35.8 to −24.0) | −30.9% (−31.8 to −27.8) |
+| Remaining 11 applications, in-app time | +1.7% (−2.1 to +7.4) | −1.8% (−3.0 to +1.7) |
+| Remaining 11 applications, total elapsed time | +3.1% (−1.4 to +6.2) | −0.6% (−3.4 to +1.0) |
+| All 13 applications, total elapsed time | −3.0% (−8.7 to −1.4) | −7.0% (−8.7 to −4.1) |
+| All 13 applications, total CPU time | −6.6% (−8.6 to −2.5) | −5.4% (−8.4 to −3.2) |
+| All 13 applications, mean peak resident memory | +7.6% (+7.5 to +7.7) | +7.2% (+7.1 to +7.3) |
+
+The stripped interpreter runner was byte-for-byte identical to the `fc1c13a4` runner (3,773,368 bytes). The experimental JIT runner was 4,874,536 bytes, an increase of 1,101,168 bytes. These are CLI measurements with SIMD and web APIs. The runners omit the host time zone feature. They measure fresh processes, so they cannot establish APK size, frame times or performance in a long-lived session.
+
+We repeated the same groups and 13 bytecode inputs with a new seed on each device. In each two-round block we randomized engine order per application and reversed it for the second round. Both phones completed 36 paired rounds. All 1,872 timed launches matched the expected answers and fuel. Battery temperatures ranged from 24.7–25.3 °C on Pixel 5 and 40.6–40.9 °C on Pixel 10a.
+
+Entries show the median change across rounds and a central 95% interval from 4,000 bootstrap resamples. Negative time changes favor the JIT. Each in-app comparison uses the geometric mean of application time ratios within a round. Elapsed and CPU times use the ratio of sums. Memory uses the ratio of mean process peaks. See `exactPinD35921cb` in the [per-launch data](results-android-jit-trial.json).
+
+### Android elapsed time and memory by application
+
+On both phones, only **MiniSearch, Delaunay/RBush and protocol parsing** had lower elapsed time with the JIT and a 95% interval below zero. PostCSS took longer with the JIT on both. On the Pixel 10a both React workloads also took longer, even though neither compiled a function. These application-level intervals are descriptive and have no correction for multiple comparisons.
+
+The table uses the same 36 paired rounds per phone at `d35921cb`. Each time cell shows the median percentage change in fresh-process elapsed time with the experimental JIT enabled and the 95% interval. Memory is the median paired change in peak RSS. The function count comes from the separate JIT probe. All changes are relative to the interpreter.
+
+| Application | Compiled functions | Pixel 5 time | Pixel 10a time | Pixel 5 memory | Pixel 10a memory |
+|---|---:|---:|---:|---:|---:|
+| exact3-shop-page | 0 | +16.1% (−4.3 to +86.9) | +0.1% (−6.8 to +1.8) | +7.4% | +6.8% |
+| react-tsx-native | 0 | +3.6% (−9.7 to +19.1) | +3.0% (+0.8 to +5.0) | +6.0% | +6.8% |
+| react-dom-ssr | 0 | +1.3% (−16.6 to +12.1) | +4.4% (+2.2 to +6.1) | +6.6% | +6.8% |
+| async-sse-pipeline | 0 | +10.3% (−9.7 to +31.1) | +0.9% (−14.1 to +2.7) | +4.0% | +3.1% |
+| css-linter-postcss | 5 | +15.4% (+2.3 to +27.7) | +5.5% (+4.7 to +8.0) | +9.4% | +8.6% |
+| edge-api-hono | 0 | −5.6% (−12.8 to +4.6) | −2.0% (−21.9 to +0.4) | +4.7% | +4.0% |
+| graphql-engine | 2 | +4.1% (−1.1 to +9.7) | +3.2% (−0.1 to +4.5) | +9.6% | +8.6% |
+| prettier-format-js | 17 | +3.3% (−1.4 to +8.5) | +3.2% (+0.9 to +4.4) | +7.0% | +6.5% |
+| protocols-msgpack-xml-csv | 10 | −8.4% (−15.0 to −4.9) | −4.9% (−5.5 to −3.0) | +8.5% | +8.1% |
+| search-etl-minisearch | 4 | −30.9% (−34.7 to −26.5) | −23.4% (−24.5 to −22.6) | +9.1% | +9.2% |
+| server-access-log | 0 | −1.9% (−11.9 to +29.1) | −1.1% (−3.4 to +1.5) | +3.5% | +3.3% |
+| server-position-feed | 1 | +0.8% (−22.9 to +24.3) | +1.7% (−1.2 to +2.7) | +7.2% | +5.2% |
+| spatial-delaunay-rbush | 25 | −23.7% (−34.2 to −13.3) | −27.7% (−28.7 to −19.7) | +15.7% | +15.5% |
+
+On December 20 we checked [Exact `bc0577a4`](https://github.com/expo/exact/commit/bc0577a409754a78848e5643734fe474ea613b6b) using the [locked dependency command](#android-interpreter-and-experimental-jit-on-december-18). Both lockfiles still pin `d35921cb`. After normalizing checkout paths, the two Android runtime trees and the iOS session tree matched the previous check at `ad735ef6` line for line. All three exclude JIT, Node-API, libuv and the compiler.
+
+## Android at Exact’s Ibex pin on December 19
+
+**Keep the interpreter on Android.** On [Ibex `fc1c13a4`](https://github.com/expo/ibex/commit/fc1c13a4f6123d45f9f3cdc4b120db47ce20ca67), the Exact shop page, native React TSX and React server rendering again compiled zero functions. The experimental JIT increased CPU time and peak resident memory for these three workloads on both devices. Total elapsed time for the group increased on Pixel 10a. The Pixel 5 interval includes no change. MiniSearch and Delaunay/RBush account for the overall JIT gain.
+
+[Exact `d406b25c`](https://github.com/expo/exact/commit/d406b25c333dd73d9016b7ec9d51f2c050181ef1) pins this revision in both lockfiles. We checked the two Android packages and the iOS session using the locked dependency command below. All three kept host time zones, SIMD and web APIs and excluded the JIT, Node-API, libuv and the compiler. We also resolved the same runtime trees at [the proposed `d35921cb` pin](https://github.com/expo/exact/pull/6996). Only the Ibex revision changed.
+
+| Experimental JIT relative to the interpreter | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Exact shop and React, total elapsed time | +4.4% (−2.9 to +13.8) | +5.2% (+0.5 to +7.7) |
+| Exact shop and React, total CPU time | +5.1% (+1.1 to +12.3) | +4.9% (+1.1 to +7.0) |
+| Exact shop and React, mean peak resident memory | +6.6% (+6.3 to +6.7) | +6.7% (+6.7 to +6.9) |
+| Exact shop and React, in-app time | +3.9% (−0.2 to +13.4) | +5.1% (−0.1 to +6.9) |
+| MiniSearch and Delaunay/RBush, in-app time | −35.4% (−37.1 to −33.5) | −30.9% (−32.7 to −29.4) |
+| Remaining 11 applications, in-app time | +2.8% (−0.1 to +7.8) | +1.2% (−1.5 to +6.1) |
+| Remaining 11 applications, total elapsed time | +3.5% (+0.6 to +7.4) | +1.2% (−1.3 to +4.3) |
+| All 13 applications, total elapsed time | −5.7% (−8.3 to −3.0) | −4.2% (−7.8 to −3.0) |
+| All 13 applications, total CPU time | −6.2% (−8.0 to −2.4) | −4.8% (−7.6 to −2.9) |
+| All 13 applications, mean peak resident memory | +7.5% (+7.4 to +7.6) | +7.1% (+7.0 to +7.2) |
+
+The stripped interpreter runner was 3,773,368 bytes. The JIT runner was 4,872,456 bytes, an increase of 1,099,088 bytes. We reused the December 18 CLI build options, timer and 13 bytecode files. Both builds enabled web APIs and SIMD. The command-line runners omit Exact’s host time zone feature. These fresh-process measurements cannot establish the APK size difference, frame times or performance in a long-lived session.
+
+We chose the groups before the repeat. The rendering group is a subset of the 11 applications left after excluding MiniSearch and Delaunay/RBush. Each phone ran 36 paired rounds. With a new seed per phone, we randomized engine order per application at the start of each two-round block and reversed it in the second round. All 1,872 timed launches matched the reference answers and paired fuel counts. We discarded an interrupted attempt on both phones when the host ran out of disk space. We streamed the complete repeat to a separate machine. Battery temperatures were 23.9–24.2 °C on Pixel 5 and 41.1–41.3 °C on Pixel 10a.
+
+Entries show the median change across rounds, with a central 95% interval from 4,000 bootstrap resamples. Negative time changes favor the JIT. Each in-app comparison takes the geometric mean of the application time ratios within a round. Elapsed and CPU times use the ratio of sums. Memory uses the ratio of mean process peaks. See `exactPinRepeat` in the [per-launch data](results-android-jit-trial.json) for all 13 applications.
+
 ## Android interpreter and experimental JIT on December 18
 
 Keep the interpreter for the Exact mobile runtime. Across 13 applications the experimental JIT reduced total elapsed time on both phones. MiniSearch and Delaunay/RBush accounted for the gain. Excluding those two in a follow-up calculation, the remaining 11 together showed no clear improvement on either phone. The Exact shop page, native React TSX and React server rendering each compiled zero functions in the diagnostic runs.
@@ -15,8 +93,39 @@ The stripped interpreter runner occupied 3,833,696 bytes. The JIT runner occupie
 | Mean peak resident memory | +7.0% (+6.8 to +7.2) | +6.6% (+6.4 to +6.8) |
 | Elapsed time, equal weight per application | −4.8% (−10.2 to −3.6) | −2.3% (−7.3 to +6.9) |
 | Total elapsed time excluding MiniSearch and Delaunay/RBush | +2.5% (−0.9 to +4.9) | +3.4% (−0.9 to +6.6) |
+| Exact shop and both React workloads, total elapsed time | +2.9% (−1.2 to +10.1) | +5.9% (+0.2 to +7.7) |
+| Exact shop and both React workloads, total CPU time | +2.8% (−1.3 to +10.2) | +5.6% (+0.1 to +8.9) |
+| Exact shop and both React workloads, mean peak resident memory | +6.0% (+5.6 to +6.3) | +5.9% (+5.7 to +6.6) |
 
 Each number is the median paired change over 18 rounds on one device. Parentheses give the central 95% interval from 4,000 bootstrap resamples of the rounds. For totals, sum the times for each engine within a round before taking the ratio. Equal weighting uses the geometric mean of the application ratios. Negative time changes favor the JIT. The application rows below use elapsed time.
+
+We grouped the Exact shop and two React workloads after the run to assess rendering costs. Each round includes three fresh processes per engine. The Pixel 5 time interval includes a small gain. The Pixel 10a interval favors the interpreter. Both phones used less memory with the interpreter. The intervals cover each comparison separately. These measurements use the December 18 runner at `a803f777`. [Exact’s update](https://github.com/expo/exact/commit/53f45988c48c112c460933ae6d5e98d648d97032) pins the later `d07aba29` revision.
+
+Six applications compiled zero functions in the probes on both phones. They were the Exact shop, the two React workloads, Hono, SSE and the access log. Grouping those six after the experiment, the JIT build increased mean peak resident memory by **4.8%** on Pixel 5 (4.5% to 5.1%) and **4.5%** on Pixel 10a (4.3% to 4.9%). The intervals for total elapsed time included no change on both devices. These estimates use the same paired rounds and bootstrap procedure as the table. The probes ran separately from the timed processes.
+
+[Exact’s next update](https://github.com/expo/exact/commit/34ceb6a896196cbaa4ca64040e0c28b9732d052d) pinned the workspace and Test262 to [Ibex `838638dd`](https://github.com/expo/ibex/commit/838638ddd7e06ded02b67fce0d9c0ab5ddb701de). The timings and byte sizes above describe the standalone runners built from the earlier `a803f777` revision.
+
+On December 19 we checked [Exact at `7226f136`](https://github.com/expo/exact/commit/7226f13653d5888c00d78aae9d78400e0e268a3d) with this pin. We inspected the locked runtime dependencies of `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios`. All three enable `default,host-time-zone,laser-vm-simd,web-apis` on `ibex-vm` and exclude JIT, Node-API, libuv and the compiler. To repeat the check in Exact, set `package` and `target` to each pair above and run
+
+```sh
+cargo tree --locked -p "$package" --target "$target" --edges normal \
+  --no-default-features --features ibex-carrier --format '{p} [{f}]'
+```
+
+We repeated the dependency check after [Exact updated both lockfiles](https://github.com/expo/exact/commit/703a4369c7355a920f6c6b461d3612f3844827e9) to [Ibex `34bd14e1`](https://github.com/expo/ibex/commit/34bd14e1638f8827318c77ece9a74f1c4de1c6e3). All three mobile targets retained the same VM features and exclusions. The phone timings below still refer to the December 18 runners.
+
+On December 19, [Exact `1c90907f`](https://github.com/expo/exact/commit/1c90907f875edd64cd1aed2e0093962e8f5ad757) pinned both lockfiles to [Ibex `ccef108d`](https://github.com/expo/ibex/commit/ccef108ded3efcf83ff1556ab890a6233f881e41). We repeated the locked dependency check at [Exact `5313cbdd`](https://github.com/expo/exact/commit/5313cbdd47b92ed82f4b20207f5c2ee734ded04c) for both Android targets and the iOS session. All three kept the interpreter, SIMD, host time zones and web APIs. None pulled in the JIT, Node-API, libuv or the compiler.
+
+We compared the three locked dependency trees with both proposed updates on December 19. After normalizing checkout paths and the Ibex revision, each tree matched its counterpart line for line. The JIT, Node-API, libuv and compiler stayed out of both Android targets and the iOS session. The phone timings below still describe the December 18 runners.
+
+| Exact main with Ibex `ccef108d` | Proposed Ibex revision |
+|---|---|
+| [`cbef1990`](https://github.com/expo/exact/commit/cbef1990e239650a5d71fed9a5e94f3f3a2493b1) and [`66ccb6d3`](https://github.com/expo/exact/commit/66ccb6d3422382b96422fa14b3ed8c83857f60fd) | [`fc1c13a4` in #6824](https://github.com/expo/exact/pull/6824) |
+| [`365b454c`](https://github.com/expo/exact/commit/365b454cf691891d1fc5dda5017c66c935fcdce4) | [`bb199125` in #6863](https://github.com/expo/exact/pull/6863) |
+
+[Exact merged #6824](https://github.com/expo/exact/commit/ff90e010e74175a62c5211cfb64a200780d37624) on December 19. At [`497e1053`](https://github.com/expo/exact/commit/497e1053150a9a1280ab813bf8a5602103c1f3ed), both lockfiles pin Ibex `fc1c13a4`. We checked all three mobile targets again. The only Ibex crates in their runtime trees were `ibex-seam`, `ibex-vm`, `ibex-bc`, `ibex-heap` and `ibex-value`. Each tree still matched the [proposed update to `bb199125`](https://github.com/expo/exact/pull/6863) after normalizing paths and the revision.
+
+[Exact `a4f98875`](https://github.com/expo/exact/commit/a4f98875252da341834ee026e7ee9f4c2aa13a8a) still pinned `fc1c13a4`. We compared both Android runtime trees and the iOS session with the [proposed update to `d35921cb`](https://github.com/expo/exact/pull/6996). After normalizing checkout paths and revisions, all three matched their respective trees on main. The [compact pointer change](./js-engines-m6.md#reading-and-writing-compact-pointers-on-arm64) requires a macOS ARM64 build with JIT support. It leaves both mobile configurations unchanged. The phone timings below are from December 18.
 
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|
@@ -41,6 +150,47 @@ Each phone first ran an untimed pair per application with `--jit-stats` on the J
 An on-device launcher timed each fresh process from before `fork` through `wait4` using `CLOCK_MONOTONIC`. It recorded child user plus system CPU time and peak resident memory. An earlier shell-timed pilot over 18 separate rounds measured −6.2% and −3.9% total elapsed time respectively. The tables use only the native timer. Battery temperatures ranged from 23.6 to 23.8 °C on the Pixel 5 and 40.1 to 40.4 °C on the Pixel 10a. Compare modes within each phone. Temperature and scheduler variation limit conclusions about small differences.
 
 [Per-launch data, hashes and paired estimates](results-android-jit-trial.json)
+
+### Android execution time inside the application
+
+The two workloads that benefited most from the experimental JIT also ran faster inside the application. In all 18 rounds on each phone, the geometric mean of the MiniSearch and Delaunay/RBush time ratios favored the JIT. For the Exact shop and React group, the interval includes both a gain and a loss on each phone. These results support keeping the interpreter for Exact rendering.
+
+| Experimental JIT change in time inside the app | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| All 13 applications | −5.1% (−10.0 to −3.5) | −1.2% (−8.8 to +3.9) |
+| MiniSearch and Delaunay/RBush | −35.6% (−37.0 to −33.6) | −30.2% (−35.7 to −23.9) |
+| Remaining 11 applications | +2.0% (−3.1 to +4.1) | +5.8% (−3.1 to +11.1) |
+| Exact shop, native React TSX and React server rendering | +6.9% (−0.8 to +12.1) | +7.1% (−6.4 to +14.3) |
+
+This follow-up uses the same 936 launches at `a803f777`. We selected the groups after the run. The last row is a subset of the preceding row. For each round and application, divide the JIT's `reportedMs` by the interpreter's. Take the geometric mean of those ratios within the group, giving each application equal weight, then the median across 18 rounds. The intervals use the same round bootstrap as the process measurements above. The applications time different amounts of work, and ten use integer millisecond clocks. These measurements exclude process startup and do not capture sustained frame times.
+
+### Time inside and outside the measured code
+
+For the amount of work these scripts actually ran, the interpreter spent less time in the measured sections of the Exact shop and two React workloads combined. The experimental JIT saved time across the full suite. On both phones the intervals for time outside the measured sections include zero.
+
+| Experimental JIT change in summed time | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Shop and both React workloads, measured sections | +3.6% (+1.7 to +11.1) | +8.0% (+1.3 to +11.1) |
+| Shop and both React workloads, remaining time | +1.6% (−6.9 to +9.1) | +0.1% (−4.6 to +8.6) |
+| All 13 applications, measured sections | −8.9% (−10.6 to −7.5) | −6.6% (−10.7 to −2.9) |
+| All 13 applications, remaining time | +1.0% (−7.1 to +4.5) | +4.9% (−5.9 to +14.2) |
+
+This follow-up reuses the [December 18 launches](results-android-jit-trial.json). The [shop, access log and position feed](https://github.com/expo/ibex/blob/a803f777daa37e1f1f7ce843fdcc36472c924f24/bench/run.mjs#L232-L239) report an average per iteration. Multiply their `reportedMs` by eight and use the other ten applications’ `reportedMs` directly. Subtract that measured duration from each launch’s `elapsedMs` to estimate the remaining time. It includes startup, warmup, output, shutdown and timer error. Sum each part per engine and round, then apply the same paired comparison and bootstrap as for total elapsed time. The sums give more weight to longer workloads than the equal-weight comparison above. The rendering group was selected after the experiment.
+
+### Exact shop page on Android
+
+The [shop workload](apps/exact3-shop-page.js) processes a page of GraphQL data and builds keyed rows. The JIT probe compiled zero functions and generated zero bytes of code for it. Across the 18 pairs on each phone, the interpreter saved a median of **560 KiB on Pixel 5** and **622 KiB on Pixel 10a** in peak resident memory. Neither phone showed a clear improvement in whole-process time with the JIT.
+
+| Phone | Measurement | Interpreter median | JIT median | Paired JIT change (95% interval) |
+|---|---|---:|---:|---:|
+| Pixel 5 | In-app time | 1.080 ms | 1.136 ms | +6.5% (+0.3 to +11.6) |
+| Pixel 5 | Whole process | 21.040 ms | 22.256 ms | +4.2% (−5.5 to +14.5) |
+| Pixel 5 | Peak resident memory | 9,614 KiB | 10,210 KiB | +5.8% (+5.4 to +7.0) |
+| Pixel 10a | In-app time | 2.801 ms | 2.952 ms | +1.2% (−7.1 to +39.8) |
+| Pixel 10a | Whole process | 66.079 ms | 74.868 ms | +1.2% (−2.7 to +35.7) |
+| Pixel 10a | Peak resident memory | 10,288 KiB | 10,926 KiB | +6.1% (+5.6 to +6.5) |
+
+These are the shop launches from the experiment above at `a803f777`. In-app time uses the workload's own timer. Compute the difference in KiB and percentage change within each pair before taking the median. This preserves pairing even when launch times vary substantially. The [Exact update](https://github.com/expo/exact/pull/6053) pinned the later `4fd36378` interpreter and separately checked the linked mobile binaries.
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
@@ -2502,3 +2652,211 @@ For Pixel 5 Prettier we compared each candidate with both the bytecode incumbent
 All ten device and application combinations fell short of the two-control screen. The preceding packages retain their scores.
 
 The study recorded 1,250 timed launches, 240 output and fuel checks, 216 sampled launches and 10 separate training launches. Another 60 on-device checks exercised different layouts, getters, exceptions and value tags with and without GC stress. Across the two Pixels, native M6 and iOS Simulator, 8/13 clear 1.67× original Ibex on all four point estimates and 7/13 clear it at all four lower 95% bounds. [Profiles, site predictions, build recipe, correctness checks and paired timings](timings-jitless-android-read-feedback.tar.gz)
+
+### Predicting the next interpreter opcode on Android
+
+At `100dc196`, a diagnostic interpreter counted the next opcode separately at each of its 306 dispatch exits. We used a separate input to select the most frequent transitions and rebuilt the interpreter for each package. Strict and broad take a direct branch after checking the next opcode. Inline executes a predicted register move or literal load at the preceding exit. Each measured dispatcher, including the matched control, received a fresh LLVM profile on the alternate input. All three variants use the preceding JavaScript, bytecode and native guest functions.
+
+The coverage column shows the fraction of dispatches in a separate scored-input trace for which the broad variant predicted the correct successor. The three timing columns give throughput relative to the preceding package in 25 balanced rounds per app and phone.
+
+| Phone | Application | Broad coverage | Strict | Broad | Inline |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | MessagePack/XML/CSV | 13.6% | 1.012× | 1.022× | 1.015× |
+| Pixel 10a | GraphQL | 22.4% | 1.008× | 0.996× | 1.014× |
+| Pixel 10a | Prettier | 13.1% | 0.995× | 0.953× | 0.958× |
+| Pixel 10a | PostCSS | 22.8% | 0.977× | 0.986× | 1.000× |
+| Pixel 10a | Exact shop page | 37.8% | 1.034× | 1.012× | 1.006× |
+| Pixel 5 | MessagePack/XML/CSV | 13.4% | 0.979× | 0.994× | 0.987× |
+| Pixel 5 | GraphQL | 18.5% | 0.996× | 1.000× | 1.020× |
+| Pixel 5 | Prettier | 16.5% | 1.002× | 0.994× | 1.005× |
+| Pixel 5 | PostCSS | 14.0% | 0.991× | 0.990× | 0.991× |
+| Pixel 5 | Exact shop page | 37.8% | 1.005× | 0.964× | 1.000× |
+
+On Pixel 10a the broad protocol package reached 1.022× (1.012–1.036) versus the incumbent and 0.999× (0.995–1.004) versus the matched control. The matched control itself reached 1.022× (1.013–1.036) versus the incumbent. Its LLVM profile and dispatcher object reproduced the earlier application-specific training byte for byte. With the runtime from that earlier study, the independent repeat gained 1.7% over the stock dispatcher. [Previous dispatcher comparison](timings-jitless-arm64-dispatch-profiles.tar.gz)
+
+The scored shop package made 9,918 counted interpreter dispatches on each phone. The scored protocol package made 32,171,335 on Pixel 10a. Much of the shop work already executes in its AOT functions and native runtime, so the shop’s high percentage covers relatively few transitions.
+
+A follow-up on the protocol workload and Pixel 5 Prettier also inlined forward branches, closure or cell reads, and receiver loads at frequently observed exits. Every taken backedge still uses the ordinary metered handler. These comparisons used 24 balanced rounds. Each relative throughput estimate has a paired 95% bootstrap interval.
+
+| Phone | Application | Follow-up vs. incumbent | Follow-up vs. matched |
+| --- | --- | ---: | ---: |
+| Pixel 10a | MessagePack/XML/CSV | 1.008× (1.004–1.011) | 0.994× (0.990–0.998) |
+| Pixel 5 | MessagePack/XML/CSV | 1.018× (0.996–1.039) | 1.022× (1.002–1.044) |
+| Pixel 5 | Prettier | 1.013× (0.997–1.029) | 1.003× (0.989–1.016) |
+
+Every package missed the required 2% gain with a lower 95% bound above parity against both the incumbent and matched control. The previously selected packages keep their scores.
+
+In separate protocol launches pinned to CPU 7, the hardware counters below cover the entire process. Each cell is the median count divided by the matched median on the same phone.
+
+| Phone | Variant | User instructions | Branch misses | CPU cycles |
+| --- | --- | ---: | ---: | ---: |
+| Pixel 10a | strict | 1.002× | 1.052× | 1.006× |
+| Pixel 10a | broad | 1.006× | 1.001× | 1.005× |
+| Pixel 10a | inline | 1.000× | 1.109× | 0.999× |
+| Pixel 10a | flow | 1.000× | 1.028× | 1.003× |
+| Pixel 5 | strict | 1.004× | 1.134× | 1.016× |
+| Pixel 5 | broad | 1.012× | 1.055× | 1.012× |
+| Pixel 5 | inline | 1.000× | 1.119× | 1.005× |
+| Pixel 5 | flow | 0.998× | 1.021× | 0.998× |
+
+The study recorded 1,466 timed launches, 20 transition-counting launches, 43 LLVM training runs and 263 device checks of output and metering. The matched protocol control exceeded four minutes at a grant of 97 and 150 seconds at a grant of 32,749 on both phones. All five configurations agreed on output, fuel and pauses at 32,749 on Pixel 5 Prettier. Across the two physical Pixels, native M6 and iOS Simulator, 8/13 clear 1.67× original Ibex on all four point estimates and 7/13 clear it at all four lower 95% bounds. [Exit counts, profiles, correctness checks, package recipe and timings](timings-jitless-android-dispatch-successors.tar.gz)
+
+### Repeated JSON strings and field names in the Android shop
+
+We compared six JSON parser changes on the unchanged Exact shop workload at `adbf4318`. Two parsers reused immutable ASCII string values within a single document. Two used word-sized comparisons for repeated field names. Two more copied verified matches from the persistent key table into the per-document predictor. Each comparison had a freshly rebuilt stock parser, the retained shop package and original Ibex. All six candidates used the same JavaScript, guest machine code and release profiles as the stock parser. The table gives paired throughput ratios and 95% intervals from 80 rounds per phone under normal Android scheduling. The last column uses a separate, larger catalog and 36 rounds.
+
+| Phone | Parser change | Scored / stock | Scored / retained | Larger catalog / stock |
+| --- | --- | ---: | ---: | ---: |
+| Pixel 10a | Short string values | 0.973× (0.937–1.010) | 0.992× (0.956–1.031) | 0.995× (0.981–1.009) |
+| Pixel 10a | String values up to 32 bytes | 1.016× (0.970–1.065) | 1.036× (0.993–1.081) | 0.991× (0.974–1.007) |
+| Pixel 10a | Overlapping key reads | 0.996× (0.957–1.038) | 1.031× (0.997–1.070) | 0.986× (0.970–1.002) |
+| Pixel 10a | Cached key words | 0.960× (0.928–0.993) | 0.994× (0.962–1.026) | 0.985× (0.969–1.001) |
+| Pixel 10a | Promote matched keys | 1.004× (0.966–1.044) | 1.024× (0.986–1.063) | 0.983× (0.970–0.996) |
+| Pixel 10a | Promote and cache key words | 1.009× (0.967–1.053) | 1.029× (0.992–1.068) | 0.988× (0.974–1.002) |
+| Pixel 5 | Short string values | 0.981× (0.947–1.007) | 0.975× (0.941–1.000) | 0.998× (0.982–1.015) |
+| Pixel 5 | String values up to 32 bytes | 0.982× (0.971–0.994) | 0.977× (0.968–0.986) | 0.987× (0.970–1.004) |
+| Pixel 5 | Overlapping key reads | 0.980× (0.970–0.990) | 0.967× (0.956–0.977) | 0.977× (0.962–0.993) |
+| Pixel 5 | Cached key words | 0.980× (0.969–0.990) | 0.966× (0.956–0.977) | 0.969× (0.954–0.985) |
+| Pixel 5 | Promote matched keys | 1.019× (1.006–1.032) | 1.004× (0.992–1.015) | 1.009× (0.993–1.027) |
+| Pixel 5 | Promote and cache key words | 0.986× (0.969–1.002) | 0.971× (0.954–0.987) | 0.992× (0.975–1.008) |
+
+Across 776 document parses in one scored process, the short-value cache reused 46,366 of 145,888 strings (31.8%). The 32-byte variant reused 29,682 (20.3%). The key trace found 105,814 local predictor hits in 243,664 field reads. Of those local hits, 36,704 had a key and colon totaling eight to sixteen bytes. Both phones produced the same counts.
+
+Copying a verified persistent hit into the local predictor changed local hits from 105,814 to 195,552 of the same 243,664 field reads. The stock parser found 131,626 matches in the persistent table and the promotion variant found 41,888 there.
+
+Pixel 5 used a median of 6 minor collections in the scored stock process and 6 with the short-value cache. Median process peak RSS was 10.5 and 10.5 MiB respectively. The archive includes the same measurements for Pixel 10a and resource readings from the other four Android workloads still below the target on either phone.
+
+All eight major collections in each scored PostCSS process started at 1,024 live dictionary shapes. The callback table held 46 entries against its threshold of 16,384. Across four diagnostic launches per phone, cumulative major pauses had a median of 38.6 ms on Pixel 10a and 33.5 ms on Pixel 5. The larger PostCSS input triggered 64 major collections per process.
+
+Adoption required at least 2% more throughput with a lower 95% bound above parity against both stock and the retained package in screening and an independent repeat. A replacement also had to beat the retained package at the lower bound in a full-suite run. The retained packages keep their scores. None of the six parser changes cleared the adoption criteria. Across the two Pixels, native M6 and iOS Simulator, 8/13 applications clear 1.67× original Ibex on all four point estimates and 7/13 at all four lower confidence bounds.
+
+The study includes 4,008 timed launches, 108 device checks of output and metering, 108 process counter measurements on CPU 7 and 16 parser traces, 32 collection traces and 96 process memory and collection measurements. Both inputs were independently recompiled and relinked for every measured parser. [Patches, input hashes, device samples, checks and rebuild recipe](timings-jitless-android-shop-json.tar.gz)
+
+### Last-property deletion in PostCSS on Android
+
+On both phones, the scored PostCSS run allocated 7,308 private dictionary shapes. Every allocation came from deleting an object’s last inline property. The larger stylesheet made 57,005 such deletions. The candidate clears the slot and restores the preceding shared shape when the property and object have ordinary data semantics. It uses the existing general deletion path for other cases. The JavaScript, compiler settings, runtime profiles, result sequence, and fuel stayed fixed within each comparison.
+
+| Phone and comparison | Candidate / stock | Candidate / retained | Candidate / original |
+| --- | ---: | ---: | ---: |
+| Pixel 10a, 36-round screen | 1.138× (1.130–1.146) | 1.129× (1.122–1.136) | 1.831× (1.821–1.842) |
+| Pixel 10a, 48-round repeat | 1.132× (1.125–1.139) | 1.127× (1.120–1.133) | 1.832× (1.823–1.840) |
+| Pixel 10a, 18-round full suite | — | 1.131× (1.114–1.150) | 1.810× (1.784–1.835) |
+| Pixel 10a, larger stylesheet | 1.105× (1.104–1.106) | — | — |
+| Pixel 5, 36-round screen | 1.097× (1.075–1.119) | 1.092× (1.074–1.110) | 1.659× (1.631–1.688) |
+| Pixel 5, 48-round repeat | 1.091× (1.075–1.107) | 1.071× (1.055–1.087) | 1.649× (1.630–1.669) |
+| Pixel 5, 18-round full suite | — | 1.080× (1.053–1.109) | 1.662× (1.637–1.688) |
+| Pixel 5, larger stylesheet | 1.098× (1.092–1.107) | — | — |
+
+Ratios use the geometric mean of within-round throughput ratios with paired 95% bootstrap intervals. The screen and repeat each required at least 2% higher throughput and a lower bound above parity against both controls. Full-suite selection required a lower bound above parity against the retained PostCSS package. The other twelve applications in that suite ran their previously selected packages.
+
+| Phone and stylesheet | Major GCs, stock → candidate | Minor GCs, stock → candidate | Peak RSS MiB, stock → candidate |
+| --- | ---: | ---: | ---: |
+| Pixel 10a, scored | 8 → 0 | 19 → 25 | 17.3 → 26.1 |
+| Pixel 10a, alternate | 64 → 3 | 149 → 230 | 17.6 → 49.1 |
+| Pixel 5, scored | 8 → 0 | 19 → 25 | 15.7 → 25.1 |
+| Pixel 5, alternate | 64 → 3 | 149 → 238 | 16.3 → 57.7 |
+
+Removing dictionary allocations also removed the collection trigger that reclaimed other objects early. Under the default 64 MiB VM heap cap, that raises process peak RSS. The table below uses the existing heap-cap option on both packages and shows median RSS and in-app time from four CPU-7 runs per cell. These runs do not affect package selection.
+
+| Phone and stylesheet | VM heap cap | Stock / candidate peak RSS, MiB | Stock / candidate ms per iteration |
+| --- | ---: | ---: | ---: |
+| Pixel 10a, scored | 8 MiB | 14.7 / 23.7 | 62.9 / 69.2 |
+| Pixel 10a, alternate | 8 MiB | 15.1 / 25.0 | 67.3 / 74.2 |
+| Pixel 10a, scored | 16 MiB | 15.0 / 29.2 | 62.5 / 61.0 |
+| Pixel 10a, alternate | 16 MiB | 15.9 / 30.0 | 67.7 / 66.8 |
+| Pixel 5, scored | 8 MiB | 13.0 / 28.0 | 59.1 / 60.6 |
+| Pixel 5, alternate | 8 MiB | 13.1 / 22.8 | 63.6 / 67.5 |
+| Pixel 5, scored | 16 MiB | 13.9 / 30.4 | 61.1 / 59.1 |
+| Pixel 5, alternate | 16 MiB | 14.3 / 33.0 | 65.8 / 62.1 |
+
+At an 8 MiB VM heap cap the candidate used more process memory and took longer on both inputs on both phones. At 16 MiB it ran faster than stock by median on both inputs on each phone, while still using more process memory.
+
+A separate macOS bytecode-interpreter run with the same source measured the shape table at exit. On the larger stylesheet the stock and candidate had 1,130 and 1,131 shared transitions, and 1.4 and 5.7 MiB of occupied old-generation space. These counts describe the interpreter on the host. The peak RSS measurements above come from the physical phones.
+
+Each default-cap collection and RSS entry is the median of six separate processes. The full-suite comparison selected the updated package on Pixel 10a and Pixel 5. The archive supplies the faster package recipe. The default VM keeps its existing deletion and collection behavior. Including the existing Apple measurements, 8/13 workloads clear 1.67× original Ibex on every target by point estimate, 7/13 clear it at all four lower confidence bounds, and 5/13 also have preceding independent confirmations.
+
+The two phones ran 2,172 timed launches and checked 24 release executions across the scored and larger inputs, including fuel and suspension counts. Both inputs were independently rebuilt and relinked. [Source patch, rebuild recipe, device observations and test results](timings-jitless-android-postcss-delete.tar.gz)
+
+#### Coverage of the newly merged typed AOT tier
+
+The compiler at `e0fd5a94` recompiled the five Android workloads still below target on either phone, using each phone’s retained function selections. It emitted typed function graphs for 0/5 scored Pixel 10a packages and 0/5 scored Pixel 5 packages. The larger inputs produced graphs for 0/5 and 0/5 respectively. All 20 device/input combinations reproduced the previous guest C and bytecode byte for byte. With unrestricted AOT selection, the compiler emitted graphs for 3/5 scored workloads. The compiler’s method-graph control produced 4 typed functions. This checks emitted code. The runtime comparisons above use their recorded source revision. The archive includes compiler, input, selection and generated-code hashes.
+
+### Typed AOT and ordinary AOT on the Android Prettier workload
+
+A compiler built from the typed-tier merge generated typed bodies for 364 Prettier functions under unrestricted selection. Six functions could enter the typed tier directly. Three ran on the separate training input. Both phones tested the same three function selections around those entries, and each selection ran with typed and ordinary AOT. A seventh package increased the retry delay after repeated early exits from the typed tier. Each package trained its own guest profile on the larger input before timing the scored formatter.
+
+| Package | Pixel 10a vs. retained | Pixel 5 vs. retained |
+| --- | ---: | ---: |
+| 34 functions, ordinary | 0.994× (0.992–0.995) | 0.977× (0.968–0.986) |
+| 34 functions, typed | 0.989× (0.988–0.991) | 0.986× (0.977–0.996) |
+| 43 functions, ordinary | 0.989× (0.988–0.991) | 0.985× (0.977–0.993) |
+| 43 functions, typed | 0.994× (0.993–0.996) | 0.984× (0.974–0.995) |
+| 78 functions, ordinary | 0.985× (0.983–0.986) | 0.969× (0.958–0.979) |
+| 78 functions, typed | 0.988× (0.987–0.990) | 0.982× (0.973–0.991) |
+| 43 functions, typed with a longer retry delay | 0.987× (0.985–0.988) | 0.980× (0.971–0.989) |
+
+| Matched comparison | Pixel 10a | Pixel 5 |
+| --- | ---: | ---: |
+| Typed / ordinary, 34 functions | 0.995× (0.994–0.997) | 1.009× (1.000–1.019) |
+| Typed / ordinary, 43 functions | 1.005× (1.003–1.006) | 0.999× (0.991–1.008) |
+| Typed / ordinary, 78 functions | 1.003× (1.002–1.005) | 1.014× (1.003–1.025) |
+| Longer / stock retry delay, 43 functions | 0.992× (0.991–0.994) | 0.996× (0.986–1.005) |
+
+Pixel 10a added 86–196 KiB to the linked executable by enabling the typed tier across the three matched selections.
+
+Pixel 5 added 86–196 KiB to the linked executable by enabling the typed tier across the three matched selections.
+
+Values are paired throughput ratios with 95% bootstrap intervals. Each phone ran six balanced rotations through all eligible packages plus original Ibex, its retained package and a fresh rebuild of the retained guest linked to the measured runtime. The fastest candidate needed a gain of at least 2% over both retained and rebuilt controls, with both lower bounds above parity, to enter a separate 64-round repeat. A candidate that passed again advanced to an 18-round comparison across all 13 workloads.
+
+Pixel 10a retained its preceding formatter package. No candidate cleared both thresholds in its 60-round screen.
+
+Pixel 5 retained its preceding formatter package. No candidate cleared both thresholds in its 60-round screen.
+
+| Scored formatter controls | Retained vs. original Ibex | Rebuilt vs. retained |
+| --- | ---: | ---: |
+| Pixel 10a | 1.675× (1.673–1.677) | 0.993× (0.992–0.995) |
+| Pixel 5 | 1.648× (1.636–1.659) | 0.999× (0.991–1.007) |
+
+These controls ran in the same 60 rounds as the candidates. The four-target scorecard uses the most recent qualifying full-suite run for each phone.
+
+| Input and retry policy | Calls to the three entry functions | Attempts to run typed code | Exits to ordinary code | Normal typed returns |
+| --- | ---: | ---: | ---: | ---: |
+| Scored, stock | 7,040 | 440 | 440 | 0 |
+| Scored, longer retry delay | 7,040 | 35 | 35 | 0 |
+| Alternate, stock | 53,724 | 3,357 | 3,357 | 0 |
+| Alternate, longer retry delay | 53,724 | 219 | 219 | 0 |
+
+These counts come from separate diagnostic builds and agreed on both phones. On the scored input, 438 of the 440 exits with the stock retry delay occurred at the same bytecode instruction in two entry functions. Both called closure function 1843. The compiler generated ordinary native code for that closure. Even with unrestricted function selection, the closure was absent from the table of targets the typed call could enter.
+
+The compiler accepted function 1843 as a closure candidate. It stopped generating a typed body at bytecode offset 16, which reads the third argument’s `backwards` property after checking for null or undefined. Both traced caller sites pass two arguments, so their calls skip that read. A separate ARM64 macOS run counted 28,145 ordinary entries to function 1843 on the scored input. 21,750 supplied two arguments, and 6,395 reached the property read. The code generator must also account for the three-argument callers.
+
+On the larger formatter input, Pixel 10a reached 1.044× (0.998–1.111) against the rebuilt control with 43 functions, typed with a longer retry delay and Pixel 5 reached 0.990× (0.988–0.993) against the rebuilt control with 34 functions, typed. These are the fastest observed packages on the guest-profile training input. Package selection used the scored input.
+
+Across both phones the study recorded 1,712 timed launches, 102 release checks of results, fuel and suspensions, 14 training launches, and 18 diagnostic launches. The benchmark used engine source at 4a62b1c2. The archive includes the ordinary and experimental compiler patches, release profiles and image hashes, generated-code comparison, instructions to rebuild the packages and samples for every timing round. [Rebuild recipe and measurements](timings-jitless-android-typed-prettier.tar.gz)
+
+Across both physical phones, native M6 and iOS Simulator, 8/13 workloads reach 1.67× original JIT-less Ibex by point estimate. 7/13 clear that mark at all four lower confidence bounds, and 5/13 also have prior independent confirmation.
+
+### Optional closure arguments and string methods in Android Prettier
+
+On both phones the typed callers entered the previously rejected scanner closure 438 times on the scored formatter input. All 438 calls executed the cached native `String.prototype.charAt` and then returned to ordinary code at the global read of `RegExp`. On the larger input, 3,351 calls reached the same read and two exited at the preceding method call. The stock compiler had exited at the call to the scanner itself. An isolated host probe found that lockdown left the global’s ordinary property cache populated, while the typed tier’s writable-slot lookup returned no slot.
+
+We compiled each selection with stock Ibex and with an experimental compiler that can leave the optional property read to ordinary code and execute checked one-argument string calls. The five-function selection used the entry functions and closure targets seen on the alternate input. Of the intermediate selections of 9, 17, 25 and 33 functions, 25 was the smallest that emitted the scanner and both observed callers. The 43-function selection came from the preceding experiment. Each phone trained its guest profiles separately on the alternate input.
+
+| Selection, experimental vs. stock compiler | Pixel 10a | Pixel 5 |
+| --- | ---: | ---: |
+| 5 functions | 0.964× (0.905–1.019) | 1.001× (0.988–1.014) |
+| 25 functions | 1.000× (0.998–1.002) | 1.004× (0.991–1.015) |
+| 43 functions | 1.006× (0.952–1.074) | 0.996× (0.983–1.009) |
+
+The table gives paired throughput ratios and 95% bootstrap intervals for the scored formatter. Each candidate also had to improve on both the retained package and its freshly relinked guest by at least 2%, with each lower confidence bound above parity, to enter a repeat. The 25-function screen ran separately. The archive includes the control comparisons, individual times and the larger-input results.
+
+| Scored formatter | Retained vs. original Ibex | Best selection vs. retained in screening | Selected package |
+| --- | ---: | ---: | --- |
+| Pixel 10a | 1.687× (1.628–1.748) | small-strings 1.005× (0.939–1.078) | Preceding package |
+| Pixel 5 | 1.649× (1.630–1.667) | core-strings 0.995× (0.983–1.009) | Preceding package |
+
+In a separate ARM64 macOS diagnostic, a checked read from the existing own-data property cache handled 661 global loads on the scored input and 5,327 on the larger input. In the scored run, all 438 scanner calls then returned to their callers, which exited when they attempted the next closure at offset 23. On the larger input, 3,351 calls reached that same closure. Selecting it explicitly still produced no typed call target on either input. The compiler trace stopped at the first one-argument method call, at offset 10. Both inputs matched the Node sequence and original fuel. This diagnostic measures execution paths. The Android timing table uses the compiler without that experimental global read.
+
+The correctness fixture uncovered a shared VM bug in which `null.length` and `undefined.length` could skip the required TypeError. Commit `31ff3c67` fixes the property-read slow path. The scanner fixture matches Node in ordinary, forced-typed and normal execution with four fuel settings, both with and without GC stress. The phones completed 84 additional checks in total on the corrected runtime, covering outputs, fuel and suspension counts. The timing screens and original study comparisons used runtime source at `2043541a`.
+
+Across both phones, native M6 and iOS Simulator, 8/13 workloads reach 1.67× the original JIT-less Ibex by point estimate, 7/13 clear that threshold at all four lower bounds, and 5/13 also have prior independent confirmation. The study recorded 940 timed launches. [Rebuild instructions, input checks and paired samples](timings-jitless-android-optional-closure.tar.gz)

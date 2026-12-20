@@ -51,10 +51,13 @@ pub(crate) fn returns_derived_record(hir: &HirFunction) -> bool {
         && std::env::var_os("IBEX_JIT_NO_DERIVED_RECORD").is_none()
 }
 
-// @ref LLP 0032.002#2.4 — chained two-argument calls in a loop.
+// @ref LLP 0032.002#2.4 — targets with support for chained calls in loops.
+const METHOD_LOOPS: bool = cfg!(all(feature = "jit", unix,
+    any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))));
+
 pub(crate) fn factory_loop(code: &[ibex_bc::decode::DecodedInst]) -> bool {
     use ibex_bc::decode::DecodedOp::CallThis2;
-    cfg!(all(feature = "jit", unix, target_arch = "x86_64")) && code.len() <= 256
+    METHOD_LOOPS && code.len() <= 256
         && code.windows(2).filter(|p| matches!((p[0].op, p[1].op),
             (CallThis2 { dst, .. }, CallThis2 { a0, a1, .. }) if dst == a0 || dst == a1)).nth(1).is_some()
         && code.iter().any(|d| d.op.jump_target().is_some_and(|t| t <= d.pc))
@@ -62,7 +65,9 @@ pub(crate) fn factory_loop(code: &[ibex_bc::decode::DecodedInst]) -> bool {
 }
 
 pub(crate) fn factory_chain(hir: &HirFunction, size: u32) -> bool {
-    cfg!(all(feature = "jit", unix, target_arch = "x86_64")) && size <= 1280
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    if !hir.factory_loop { return false; }
+    METHOD_LOOPS && size <= 1280
         && !hir.has_exc_handlers && nested_calls(hir)
         && std::env::var_os("IBEX_JIT_NO_FACTORY_LOOP").is_none()
 }
@@ -131,8 +136,7 @@ pub(crate) fn load_own_global(
 // justify collecting feedback. The HIR check requires actual direct reads.
 pub(crate) fn repeated_bounds(code: &[ibex_bc::decode::DecodedInst]) -> bool {
     use ibex_bc::decode::DecodedOp::*;
-    cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
-        && code.len() <= 96
+    METHOD_LOOPS && code.len() <= 96
         && code.windows(2).filter(|p| matches!((p[0].op, p[1].op),
             (CallProp0 { dst, .. }, JLess { b, .. }) if b == dst)).nth(1).is_some()
         && code.iter().filter(|d| matches!(d.op, CallProp1 { .. })).nth(1).is_some()
@@ -174,7 +178,7 @@ pub(crate) fn indexed_receiver(code: &[ibex_bc::decode::DecodedInst]) -> Option<
             && matches!(p[2].op, JTrue { cond, .. } | JFalse { cond, .. } if cond == dst)
             && (matches!(p[3].op, CallProp0 { obj, .. } | CallProp1 { obj, .. }
                 | CallProp2 { obj, .. } if obj == value)
-                || cfg!(target_arch = "x86_64") && i > 0
+                || cfg!(any(target_arch = "x86_64", target_os = "macos")) && i > 0
                 && matches!((code[i - 1].op, p[3].op, code.get(i + 4).map(|d| d.op)),
                     (GetById { dst: s, atom, obj: base, .. }, GetById { dst: d, atom: key, obj: owner, .. },
                      Some(PutByVal { obj, val, .. })) if (s, atom, base, d, val) == (source, key, owner, obj, value))
@@ -557,7 +561,12 @@ pub(crate) fn try_lower_known_math_call(
         BID_MATH_POW if raw_args.len() == 2 => {
             if !matches!(hir.inst(raw_args[1]).op, HirOp::ConstF64(b) if f64::from_bits(b) == 2.0) {
                 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-                if hir.power_calls.len() < 4 {
+                let track = true;
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                let track = hir.factory_loop;
+                #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64",
+                    all(target_os = "macos", target_arch = "aarch64"))))]
+                if track && hir.power_calls.len() < 4 {
                     hir.power_calls.push(pc);
                 }
                 return None;
