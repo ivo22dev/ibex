@@ -1127,6 +1127,10 @@ int ibex_try_coll_obj_grow_and_insert_fast(
     memcpy(&ecap, ent + OFF_HDR_EXTRA, 4); memcpy(&elen, ent + OFF_SVA_LEN, 4);
     uint32_t stride = is_map ? 2u : 1u;
     if (elen > ecap || elen > 1022u) return 0;
+    /* @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — an iterated grow goes to Rust, which leaves a tombstone for the cursors behind it */
+    uint32_t cmeta;
+    memcpy(&cmeta, col, 4);
+    if (elen + stride > ecap && (cmeta & FLAG_COLL_HAS_ITER) != 0u) return 0;
     const uint32_t *eslots = (const uint32_t *)(ent + OFF_SVA_SLOTS);
     uint32_t live_idx[512], live_hash[512], live_cnt = 0u;
     int any_nursery = 0;

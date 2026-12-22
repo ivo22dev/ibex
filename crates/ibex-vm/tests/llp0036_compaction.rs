@@ -761,3 +761,36 @@ fn llp0036_restore_rejects_retired_arrays_and_unmarked_or_foreign_cursors() {
     retired[entries + 1] |= 0x20;
     assert!(restore(retired).unwrap_err().contains("retired Map/Set entries array"));
 }
+
+#[test]
+fn llp0036_growth_with_object_keys_keeps_the_cursors_of_an_iterated_collection() {
+    // @ref LLP 0036#2 — the C growth path for object keys must leave the retired array to Rust.
+    let src = r#"
+        const out = [];
+        for (const start of [0, 1, 5]) {
+            const s = new Set(), m = new Map();
+            for (let i = 0; i < start; i++) { s.add({ i }); m.set({ i }, i); }
+            const values = s.values(), entries = m.entries();
+            values.next(); entries.next();
+            const left = Math.max(start - 1, 0);
+            if (start === 0) { out.push(values.next().done, entries.next().done); }
+            for (let i = start; i < 300; i++) { s.add({ i }); m.set({ i }, i); }
+            let a = 0, b = 0;
+            for (const v of values) a += v.i === start - left + a ? 1 : 1000;
+            for (const [k, v] of entries) b += k.i === v ? 1 : 1000;
+            out.push(a, b);
+        }
+        const cleared = new Set([1, 2]);
+        const it = cleared.values();
+        it.next();
+        cleared.clear();
+        for (let i = 0; i < 40; i++) cleared.add({ i });
+        let seen = 0;
+        for (const v of it) seen += v.i === seen ? 1 : 1000;
+        out.push(seen);
+        return out.join(",");
+    "#;
+    for stress in [false, true] {
+        assert_eq!(run_js_with_cap(src, 32, stress), "true,true,0,0,299,299,299,299,40");
+    }
+}
